@@ -60,11 +60,16 @@ object AppState {
     private var server: GcatServer? = null
     private var syncJob: Job? = null
     private var baselineJob: Job? = null
+    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** 仅测试用：发送端只发 Pictures/GalleryCATTest 下的图，避免动用户真实相册。 */
     @Volatile
     var debugTestOnly: Boolean = false
+
+    /** 用户本次会话主动关掉了接收模式，onResume 不应再自动打开。 */
+    @Volatile
+    var userDisabledReceiving: Boolean = false
 
     @Synchronized
     fun init(context: Context) {
@@ -172,13 +177,38 @@ object AppState {
     }
 
     fun startBrowsing() {
+        acquireMulticastLock()
         discovery.startBrowse()
         peers.value = discovery.currentPeers()
     }
 
     fun stopBrowsing() {
         discovery.stopBrowse()
+        releaseMulticastLock()
         peers.value = emptyList()
+    }
+
+    /**
+     * Android 上 mDNS 收包依赖组播；部分 ROM（尤其省电模式下）会过滤组播，
+     * 导致 NsdManager 一直发现不到对方。浏览期间持有 MulticastLock 可避免这个问题。
+     */
+    private fun acquireMulticastLock() {
+        if (multicastLock != null) return
+        runCatching {
+            val wm = appContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+            multicastLock = wm.createMulticastLock("gcat-mdns").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            log("已持有组播锁，开始监听广播包")
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        multicastLock?.let { lock ->
+            runCatching { if (lock.isHeld) lock.release() }
+        }
+        multicastLock = null
     }
 
     fun sync(peer: LanDiscovery.Peer, pinCode: String) {

@@ -110,7 +110,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="正在搜索…（两台设备需在同一 Wi-Fi）"
+            android:text="正在搜索…（对方也要打开本 App 并完成基线索引）"
             android:textColor="#6E7681"
             android:textSize="12sp" />
 

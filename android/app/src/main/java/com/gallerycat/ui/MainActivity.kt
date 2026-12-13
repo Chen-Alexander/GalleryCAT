@@ -27,6 +27,7 @@ import kotlinx.coroutines.launch
 class MainActivity : AppCompatActivity() {
 
     private lateinit var b: ActivityMainBinding
+    private var updatingSwitch = false
 
     private val permLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
@@ -51,16 +52,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         b.swReceive.setOnCheckedChangeListener { view, checked ->
+            // 程序化同步 UI 时不要触发副作用
+            if (updatingSwitch) return@setOnCheckedChangeListener
             if (checked) {
+                AppState.userDisabledReceiving = false
                 // 硬性拦截：没有基线索引就接收，会把本机已有照片重复落库
                 if (!AppState.baselineCompleted.value) {
-                    if (view.isChecked) view.isChecked = false
+                    setSwitchSilently(false)
                     showBaselineGate()
                     return@setOnCheckedChangeListener
                 }
                 ensureNotificationPermission()
-                VaultService.start(this)
+                startVaultService()
             } else {
+                AppState.userDisabledReceiving = true
                 VaultService.stop(this)
                 AppState.stopReceiving()
             }
@@ -85,6 +90,31 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         AppState.startBrowsing()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 打开应用即上线：基线完成后自动作为仓库端在线。
+        // 否则两台设备都只打开 App 时谁都不广播，彼此永远发现不到。
+        // 放在 onResume 而不是 onStart：前台服务在 Activity 真正可见后启动才不会被系统拦。
+        if (AppState.baselineCompleted.value && !AppState.receiving.value && !AppState.userDisabledReceiving) {
+            AppState.log("自动开启接收模式（基线已完成）")
+            startVaultService()
+        }
+    }
+
+    private fun startVaultService() {
+        try {
+            VaultService.start(this)
+        } catch (e: Exception) {
+            AppState.log("启动接收服务失败: ${e.message}")
+        }
+    }
+
+    private fun setSwitchSilently(value: Boolean) {
+        updatingSwitch = true
+        b.swReceive.isChecked = value
+        updatingSwitch = false
     }
 
     override fun onStop() {
@@ -142,7 +172,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 launch {
                     AppState.receiving.collect { r ->
-                        b.swReceive.isChecked = r
+                        setSwitchSilently(r)
                     }
                 }
             }
