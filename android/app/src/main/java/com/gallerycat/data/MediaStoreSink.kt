@@ -50,13 +50,21 @@ class MediaStoreSink(
         val existing = findJournal(hex)
         if (existing != null) {
             val uri = Uri.parse(existing.first)
-            val onDisk = statSize(uri)
-            val hasher = ContentHasher()
-            primeHasher(uri, onDisk, hasher)
-            val out = resolver.openOutputStream(uri, "wa")
-                ?: throw IOException("无法续写 pending 条目")
-            parts[hex] = OpenPart(uri, existing.second, size, onDisk, hasher, out)
-            return onDisk
+            if (pendingExists(uri)) {
+                val resumed = runCatching {
+                    val onDisk = statSize(uri)
+                    val hasher = ContentHasher()
+                    primeHasher(uri, onDisk, hasher)
+                    val out = resolver.openOutputStream(uri, "wa")
+                        ?: throw IOException("无法续写 pending 条目")
+                    parts[hex] = OpenPart(uri, existing.second, size, onDisk, hasher, out)
+                    onDisk
+                }.getOrNull()
+                if (resumed != null) return resumed
+            }
+            // 半成品已被系统回收或被清理：丢弃 journal，重新开始，避免永久卡死
+            deleteJournal(hex)
+            runCatching { resolver.delete(uri, null, null) }
         }
 
         // 2) 全新文件
@@ -171,8 +179,16 @@ class MediaStoreSink(
 
     // ---- 内部 ----
 
-    private fun statSize(uri: Uri): Long {
+    private fun pendingExists(uri: Uri): Boolean {
         return try {
+            resolver.query(uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null)
+                ?.use { it.moveToFirst() } ?: false
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun statSize(uri: Uri): Long {        return try {
             resolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
         } catch (e: Exception) {
             0L

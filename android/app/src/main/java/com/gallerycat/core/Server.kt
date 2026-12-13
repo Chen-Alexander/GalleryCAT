@@ -33,6 +33,17 @@ class GcatServer(
     var activeConnections: Int = 0
         private set
 
+    @Volatile
+    private var activeSocket: Socket? = null
+
+    /** 最近一次连接是否仍在进行（用于接收端「停止」）。 */
+    fun hasActiveSession(): Boolean = activeSocket?.isClosed == false || activeConnections > 0
+
+    /** 用户点「停止」时，接收端也要能立刻断开当前连接，否则对端会继续发。 */
+    fun abortActiveSession() {
+        runCatching { activeSocket?.close() }
+    }
+
     @Synchronized
     fun start(): Int {
         if (running) return boundPort
@@ -75,6 +86,7 @@ class GcatServer(
 
     private fun handleConnection(socket: Socket) {
         activeConnections++
+        activeSocket = socket
         var peerName = "?"
         try {
             socket.tcpNoDelay = true
@@ -241,6 +253,7 @@ class GcatServer(
             logger.log("连接异常($peerName): ${e.message}")
             runCatching { socket.close() }
         } finally {
+            if (activeSocket === socket) activeSocket = null
             activeConnections--
         }
     }

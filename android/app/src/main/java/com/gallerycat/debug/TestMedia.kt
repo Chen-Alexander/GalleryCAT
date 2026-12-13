@@ -76,7 +76,6 @@ object TestMedia {
      */
     fun injectAsset(context: Context, assetName: String, padBytes: Int, label: String?): Uri? {
         val base = context.assets.open("testimg/$assetName.jpg").use { it.readBytes() }
-        val payload = if (padBytes > 0) base + ByteArray(padBytes) else base
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, label ?: "gcat_${assetName}_${System.currentTimeMillis()}.jpg")
@@ -85,7 +84,17 @@ object TestMedia {
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-        resolver.openOutputStream(uri)?.use { it.write(payload) }
+        resolver.openOutputStream(uri)?.use { out ->
+            out.write(base)
+            // 分块写入填充，避免一次分配几百 MB 把进程 OOM 掉
+            var remaining = padBytes
+            val chunk = ByteArray(1024 * 1024)
+            while (remaining > 0) {
+                val n = minOf(chunk.size, remaining)
+                out.write(chunk, 0, n)
+                remaining -= n
+            }
+        }
         values.clear()
         values.put(MediaStore.MediaColumns.IS_PENDING, 0)
         resolver.update(uri, values, null, null)

@@ -32,6 +32,7 @@ class DebugReceiver : BroadcastReceiver() {
         Log.i(TAG, "cmd=$cmd")
         when (cmd) {
             "status" -> AppState.logStatus()
+            "cancel" -> AppState.cancelSync()
             "peers" -> AppState.logPeers()
             "sync_first" -> {
                 val pin = intent.getStringExtra("pin") ?: return

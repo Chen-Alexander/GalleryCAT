@@ -6,6 +6,9 @@ import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
+/** 用户主动停止同步。与网络错误区分开，不能被重连逻辑吞掉。 */
+class SyncCancelledException(message: String = "已停止") : RuntimeException(message)
+
 /**
  * 发送端引擎。按窗口推进：算指纹 → 批量 QUERY → 只传对端缺的。
  * 去重判定完全交给接收端（QUERY 结果），本地只缓存指纹，
@@ -58,10 +61,7 @@ class SyncEngine(
         val uploadedIds = HashSet<String>()
         try {
             for (win in items.chunked(window)) {
-                if (cancelled) {
-                    listener.onLog("用户取消")
-                    break
-                }
+                if (cancelled) throw SyncCancelledException()
                 val ids = arrayOfNulls<ByteArray>(win.size)
 
                 // 1) 解析指纹：缓存命中直接用，未命中并行计算
@@ -100,7 +100,7 @@ class SyncEngine(
 
                 // 3) 只传缺的
                 for ((k, i) in ready.withIndex()) {
-                    if (cancelled) break
+                    if (cancelled) throw SyncCancelledException()
                     val item = win[i]
                     val id = ids[i]!!
                     if (present.getOrElse(k) { false }) {
@@ -114,9 +114,17 @@ class SyncEngine(
                         doneFiles++
                     } else {
                         emit("传输中", item.name)
-                        val ok = runCatching { upload(session, item, id, selfName) }
-                            .onFailure { listener.onLog("传输失败 ${item.name}: ${it.message}") }
-                            .getOrDefault(false)
+                        val ok = try {
+                            upload(session, item, id, selfName)
+                        } catch (e: SyncCancelledException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // 取消时 socket 会被强制关闭，这里会抛 IOException；
+                            // 不能把它当成"传输失败"，否则用户看到的是失败而不是已停止。
+                            if (cancelled) throw SyncCancelledException()
+                            listener.onLog("传输失败 ${item.name}: ${e.message}")
+                            false
+                        }
                         if (ok) {
                             uploadedIds.add(id.toHex())
                             outcome.sent++
@@ -187,6 +195,7 @@ class SyncEngine(
     }
 
     private fun upload(session: FrameSession, item: MediaItem, id: ByteArray, selfName: String): Boolean {
+        if (cancelled) throw SyncCancelledException()
         session.send(
             Proto.F_PUT_BEGIN,
             BodyWriter()
@@ -229,6 +238,7 @@ class SyncEngine(
             var sent = offset
             val buf = ByteArray(chunkSize)
             while (true) {
+                if (cancelled) throw SyncCancelledException()
                 val n = reader.read(buf, 0, buf.size)
                 if (n <= 0) break
                 session.send(
@@ -280,13 +290,31 @@ class SyncClient(
     private val logger: Logger = Logger {},
     private val maxAttempts: Int = 6
 ) {
+    @Volatile
+    private var activeSocket: Socket? = null
+
+    @Volatile
+    private var aborted: Boolean = false
+
+    /**
+     * 用户点「停止同步」时调用。
+     * 光给协程发 cancel 打断不了阻塞的 socket 读写，必须把连接关掉，
+     * 让 read/write 抛异常退出，同时置位标志避免重连逻辑又把连接拉起来。
+     */
+    fun abort() {
+        aborted = true
+        runCatching { activeSocket?.close() }
+    }
+
     fun syncTo(host: String, port: Int, pin: String): SyncEngine.Outcome {
         var attempt = 0
         var total = SyncEngine.Outcome()
         while (true) {
+            if (aborted) throw SyncCancelledException()
             attempt++
             try {
                 Socket().use { socket ->
+                    activeSocket = socket
                     socket.tcpNoDelay = true
                     socket.soTimeout = 60_000
                     socket.connect(InetSocketAddress(host, port), 10_000)
@@ -303,9 +331,12 @@ class SyncClient(
                     runCatching { session.send(Proto.F_BYE, ByteArray(0)) }
                     return total
                 }
+            } catch (e: SyncCancelledException) {
+                throw e
             } catch (e: AuthException) {
                 throw e
             } catch (e: Exception) {
+                if (aborted || engine.cancelled) throw SyncCancelledException()
                 logger.log("连接失败(第 $attempt 次): ${e.message}")
                 if (attempt >= maxAttempts) throw e
                 val backoff = minOf(30_000L, 1000L shl minOf(attempt - 1, 5))
@@ -313,8 +344,11 @@ class SyncClient(
                     Thread.sleep(backoff)
                 } catch (ie: InterruptedException) {
                     Thread.currentThread().interrupt()
+                    if (aborted) throw SyncCancelledException()
                     return total
                 }
+            } finally {
+                activeSocket = null
             }
         }
     }

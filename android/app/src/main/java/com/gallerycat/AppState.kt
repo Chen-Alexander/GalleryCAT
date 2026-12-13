@@ -10,6 +10,7 @@ import com.gallerycat.core.Logger
 import com.gallerycat.core.PeerIdentity
 import com.gallerycat.core.ProgressListener
 import com.gallerycat.core.SendProgress
+import com.gallerycat.core.SyncCancelledException
 import com.gallerycat.core.SyncClient
 import com.gallerycat.core.SyncEngine
 import com.gallerycat.core.toHex
@@ -61,6 +62,13 @@ object AppState {
     private var syncJob: Job? = null
     private var baselineJob: Job? = null
     private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
+
+    @Volatile
+    private var activeEngine: SyncEngine? = null
+
+    @Volatile
+    private var activeClient: SyncClient? = null
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** 仅测试用：发送端只发 Pictures/GalleryCATTest 下的图，避免动用户真实相册。 */
@@ -233,25 +241,46 @@ object AppState {
                 }
                 val engine = SyncEngine(source, index, listener)
                 val client = SyncClient(identity, engine, Logger { log(it) })
+                activeEngine = engine
+                activeClient = client
                 val outcome = client.syncTo(peer.host, peer.port, pinCode)
                 log("同步结束: 新增 ${outcome.sent}，已存在 ${outcome.skipped}，失败 ${outcome.failed}")
                 indexedCount.value = index.rawCount()
+            } catch (e: SyncCancelledException) {
+                log("同步已停止（已传部分保留在对方设备，下次会从断点续传）")
             } catch (e: AuthException) {
                 log("认证失败: ${e.message}（请在对方设备上核对配对码）")
             } catch (e: Exception) {
                 log("同步失败: ${e.message}")
             } finally {
+                activeEngine = null
+                activeClient = null
                 syncing.value = false
                 progress.value = null
             }
         }
     }
 
+    /**
+     * 停止同步。注意：只在 UI 上把状态清掉是没用的 ——
+     * 传输是阻塞式 socket I/O，协程取消打断不了它，必须关掉连接并置取消标志。
+     */
     fun cancelSync() {
+        val engine = activeEngine
+        val client = activeClient
+        val receiving = server?.hasActiveSession() == true
+        if (engine == null && client == null && !receiving) {
+            log("当前没有正在进行的同步")
+            syncing.value = false
+            progress.value = null
+            return
+        }
+        engine?.cancelled = true
+        client?.abort()
+        server?.abortActiveSession()
         syncJob?.cancel()
-        syncing.value = false
-        progress.value = null
-        log("已请求停止同步")
+        progress.value = SendProgress("正在停止…", 0, 0, 0, 0, "", 0, 0)
+        log("已请求停止…")
     }
 
     fun startBaseline() {
