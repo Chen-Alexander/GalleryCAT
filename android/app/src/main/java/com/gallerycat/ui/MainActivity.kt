@@ -184,7 +184,7 @@ class MainActivity : AppCompatActivity() {
         b.tvEmpty.visibility = if (peers.isEmpty()) android.view.View.VISIBLE else android.view.View.GONE
         for (peer in peers) {
             val btn = MaterialButton(this).apply {
-                text = "${peer.name}\n${peer.host}:${peer.port}"
+                text = peer.name
                 isAllCaps = false
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,

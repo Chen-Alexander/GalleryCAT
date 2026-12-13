@@ -114,8 +114,8 @@ struct DeviceRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(peer.name)
                     .font(.subheadline.weight(.medium))
-                Text(String(peer.id.prefix(8)) + "…")
-                    .font(.caption.monospaced())
+                Text("点击同步")
+                    .font(.caption)
                     .foregroundColor(.secondary)
             }
             Spacer()

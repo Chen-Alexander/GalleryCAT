@@ -92,9 +92,8 @@ final class AppModel: ObservableObject {
 
     init() {
         let defaults = UserDefaults.standard
-
         let storedName = defaults.string(forKey: "gcat.deviceName") ?? ""
-        localName = storedName.isEmpty ? UIDevice.current.name : storedName
+        localName = storedName.isEmpty ? AppModel.defaultDeviceName() : storedName
 
         let storedPin = defaults.string(forKey: "gcat.pin") ?? ""
         if storedPin.count == 6 && storedPin.allSatisfy({ $0.isNumber }) {
@@ -719,6 +718,12 @@ final class AppModel: ObservableObject {
     static func generatePin() -> String {
         let value = Int.random(in: 0...999999)
         return String(format: "%06d", value)
+    }
+
+    /// 设备列表展示用：「厂商 + 型号」，例如 `Apple iPhone`，与 Android 端 `Xiaomi 24069RA21C` 对齐。
+    static func defaultDeviceName() -> String {
+        let model = UIDevice.current.model
+        return model.isEmpty ? "Apple" : "Apple \(model)"
     }
 
     static func formatBytes(_ value: Int64) -> String {

@@ -88,7 +88,7 @@ object AppState {
         val idHex = prefs.getString("device_id", null) ?: Crypto.randomBytes(16).toHex().also {
             prefs.edit().putString("device_id", it).apply()
         }
-        val name = prefs.getString("device_name", null) ?: Build.MODEL.orEmpty().ifBlank { "Android" }
+        val name = prefs.getString("device_name", null) ?: buildDeviceName()
         val savedPin = prefs.getString("pin", null) ?: randomPin().also {
             prefs.edit().putString("pin", it).apply()
         }
@@ -107,6 +107,18 @@ object AppState {
         // 老版本升级上来时索引里已有内容，视为基线已完成
         baselineCompleted.value = prefs.getBoolean("baseline_done", false) || index.rawCount() > 0
         log("本机: $name")
+    }
+
+    /** 「厂商 + 型号」，例如 `Xiaomi 24069RA21C`、`Vivo V2272A`，用于设备列表展示。 */
+    private fun buildDeviceName(): String {
+        val vendor = Build.MANUFACTURER.orEmpty().trim()
+            .ifBlank { Build.BRAND.orEmpty().trim() }
+            .replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.US) else it.toString() }
+        val model = Build.MODEL.orEmpty().trim()
+        return listOf(vendor, model)
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+            .ifBlank { "Android" }
     }
 
     fun log(msg: String) {
