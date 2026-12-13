@@ -1,0 +1,80 @@
+# XcodeGen 配置：在 ios/ 目录执行 `xcodegen generate` 生成 GalleryCAT.xcodeproj
+name: GalleryCAT
+
+options:
+  minimumXcodeGenVersion: "2.35.0"
+  bundleIdPrefix: com.gallerycat
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+  xcodeVersion: "15.0"
+
+configs:
+  Debug: debug
+  Release: release
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    ENABLE_BITCODE: NO
+    # 任务要求：不使用 Swift 6 严格并发。Swift 5 语言模式下这只会影响诊断级别。
+    SWIFT_STRICT_CONCURRENCY: minimal
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MACCATALYST: NO
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ALWAYS_SEARCH_USER_PATHS: NO
+    CLANG_ENABLE_MODULES: YES
+    CLANG_ENABLE_OBJC_ARC: YES
+    SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+  configs:
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: "-O"
+
+targets:
+  GalleryCAT:
+    type: application
+    platform: iOS
+    sources:
+      - path: GalleryCAT
+        excludes:
+          - "Info.plist"
+    settings:
+      base:
+        PRODUCT_NAME: GalleryCAT
+        PRODUCT_BUNDLE_IDENTIFIER: com.gallerycat.ios
+        INFOPLIST_FILE: GalleryCAT/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        # 桥接头保证 `import CommonCrypto` 在缺少 modulemap 的 SDK 上也能编译。
+        SWIFT_OBJC_BRIDGING_HEADER: GalleryCAT/Support/GalleryCAT-Bridging-Header.h
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+        OTHER_LDFLAGS: "$(inherited) -lsqlite3"
+    dependencies:
+      - sdk: Network.framework
+      - sdk: Photos.framework
+      - sdk: CryptoKit.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: UIKit.framework
+      - sdk: libsqlite3.tbd
+
+schemes:
+  GalleryCAT:
+    build:
+      targets:
+        GalleryCAT: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

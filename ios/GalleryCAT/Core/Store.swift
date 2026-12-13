@@ -1,0 +1,783 @@
+// Store.swift
+// 职责：SQLite 索引库（content / outgoing / transfer_journal / settings），
+//        是"本机拥有哪些内容"和"哪些还没发出去"的唯一持久化事实源。
+//        内容身份为 16 字节 ContentId，落库统一存 32 字符 hex TEXT。
+
+import Foundation
+import SQLite3
+
+// MARK: - 记录结构
+
+struct ContentRecord {
+    let id: ContentId
+    let size: Int64
+    let mediaId: String?
+    let path: String?
+    let captured: Int64
+}
+
+enum OutgoingState: String {
+    case pending
+    case hashed
+    case present
+    case needUpload = "need_upload"
+    case uploading
+    case done
+    case failed
+
+    static func parse(_ raw: String) -> OutgoingState {
+        return OutgoingState(rawValue: raw) ?? .pending
+    }
+}
+
+struct OutgoingRecord {
+    let assetId: String
+    let size: Int64
+    let mtime: Int64
+    let contentId: ContentId?
+    let state: OutgoingState
+    let failCount: Int
+    let stagedPath: String?
+}
+
+struct AssetSeed {
+    let assetId: String
+    let size: Int64
+    let mtime: Int64
+}
+
+struct JournalRecord {
+    let contentId: ContentId
+    let device: String
+    let name: String
+    let size: Int64
+    let received: Int64
+    let startedAt: Int64
+    let updatedAt: Int64
+}
+
+struct OutgoingStats {
+    let totalFiles: Int
+    let doneFiles: Int
+    let totalBytes: Int64
+    let doneBytes: Int64
+    let pendingFiles: Int
+    let indexedFiles: Int
+}
+
+enum StoreError: Error, CustomStringConvertible {
+    case openFailed(String)
+    case closed
+    case sqlite(String)
+
+    var description: String {
+        switch self {
+        case .openFailed(let message):
+            return "打开索引库失败：\(message)"
+        case .closed:
+            return "索引库已关闭"
+        case .sqlite(let message):
+            return "索引库错误：\(message)"
+        }
+    }
+}
+
+// MARK: - SQLite 薄封装
+
+private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+private final class SQLiteDatabase {
+    private var handle: OpaquePointer?
+
+    init(path: String) throws {
+        var opened: OpaquePointer?
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        let result = sqlite3_open_v2(path, &opened, flags, nil)
+        guard result == SQLITE_OK, let database = opened else {
+            var message = "code \(result)"
+            if let database = opened {
+                message = String(cString: sqlite3_errmsg(database))
+                sqlite3_close(database)
+            }
+            throw StoreError.openFailed("\(path)：\(message)")
+        }
+        handle = database
+        sqlite3_busy_timeout(database, 5000)
+        try execute("PRAGMA journal_mode=WAL;")
+        try execute("PRAGMA synchronous=NORMAL;")
+    }
+
+    deinit {
+        if let handle = handle {
+            sqlite3_close(handle)
+        }
+    }
+
+    func execute(_ sql: String) throws {
+        guard let handle = handle else { throw StoreError.closed }
+        var errorPointer: UnsafeMutablePointer<Int8>?
+        let result = sqlite3_exec(handle, sql, nil, nil, &errorPointer)
+        guard result == SQLITE_OK else {
+            var message = "code \(result)"
+            if let pointer = errorPointer {
+                message = String(cString: pointer)
+                sqlite3_free(pointer)
+            }
+            throw StoreError.sqlite(message)
+        }
+    }
+
+    func prepare(_ sql: String) throws -> SQLiteStatement {
+        guard let handle = handle else { throw StoreError.closed }
+        var statement: OpaquePointer?
+        let result = sqlite3_prepare_v2(handle, sql, -1, &statement, nil)
+        guard result == SQLITE_OK, let prepared = statement else {
+            throw StoreError.sqlite(String(cString: sqlite3_errmsg(handle)))
+        }
+        return SQLiteStatement(handle: prepared, database: handle)
+    }
+
+    var changes: Int {
+        guard let handle = handle else { return 0 }
+        return Int(sqlite3_changes(handle))
+    }
+}
+
+private final class SQLiteStatement {
+    private let handle: OpaquePointer
+    private let database: OpaquePointer
+
+    init(handle: OpaquePointer, database: OpaquePointer) {
+        self.handle = handle
+        self.database = database
+    }
+
+    deinit {
+        sqlite3_finalize(handle)
+    }
+
+    func reset() {
+        sqlite3_reset(handle)
+    }
+
+    func clearBindings() {
+        sqlite3_clear_bindings(handle)
+    }
+
+    func bindText(_ index: Int32, _ value: String) {
+        sqlite3_bind_text(handle, index, value, -1, sqliteTransient)
+    }
+
+    func bindInt64(_ index: Int32, _ value: Int64) {
+        sqlite3_bind_int64(handle, index, value)
+    }
+
+    func bindNull(_ index: Int32) {
+        sqlite3_bind_null(handle, index)
+    }
+
+    @discardableResult
+    func step() throws -> Bool {
+        let result = sqlite3_step(handle)
+        switch result {
+        case SQLITE_ROW:
+            return true
+        case SQLITE_DONE:
+            return false
+        default:
+            throw StoreError.sqlite(String(cString: sqlite3_errmsg(database)))
+        }
+    }
+
+    func columnInt64(_ index: Int32) -> Int64 {
+        return sqlite3_column_int64(handle, index)
+    }
+
+    func columnText(_ index: Int32) -> String? {
+        guard sqlite3_column_type(handle, index) != SQLITE_NULL else { return nil }
+        guard let pointer = sqlite3_column_text(handle, index) else { return nil }
+        return String(cString: pointer)
+    }
+}
+
+// MARK: - Store
+
+final class Store {
+    private let queue = DispatchQueue(label: "com.gallerycat.store")
+    private var database: SQLiteDatabase?
+
+    init(path: String) throws {
+        let fileManager = FileManager.default
+        let directory = (path as NSString).deletingLastPathComponent
+        if !directory.isEmpty && !fileManager.fileExists(atPath: directory) {
+            try fileManager.createDirectory(atPath: directory, withIntermediateDirectories: true, attributes: nil)
+        }
+        let database = try SQLiteDatabase(path: path)
+        self.database = database
+        try createSchema(database)
+    }
+
+    func close() {
+        queue.sync {
+            self.database = nil
+        }
+    }
+
+    private func withDatabase<T>(_ body: (SQLiteDatabase) throws -> T) throws -> T {
+        return try queue.sync {
+            guard let database = self.database else { throw StoreError.closed }
+            return try body(database)
+        }
+    }
+
+    private func createSchema(_ database: SQLiteDatabase) throws {
+        try database.execute("""
+        CREATE TABLE IF NOT EXISTS content (
+            id TEXT PRIMARY KEY,
+            size INTEGER NOT NULL,
+            media_id TEXT,
+            path TEXT,
+            captured INTEGER,
+            origin TEXT,
+            added_at INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS outgoing (
+            asset_id TEXT PRIMARY KEY,
+            size INTEGER NOT NULL,
+            mtime INTEGER NOT NULL,
+            content_id TEXT,
+            state TEXT NOT NULL,
+            fail_count INTEGER NOT NULL DEFAULT 0,
+            staged_path TEXT,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_outgoing_state ON outgoing(state);
+        CREATE TABLE IF NOT EXISTS transfer_journal (
+            content_id TEXT PRIMARY KEY,
+            device TEXT,
+            name TEXT,
+            size INTEGER,
+            received INTEGER,
+            started_at INTEGER,
+            updated_at INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        );
+        """)
+    }
+
+    // MARK: content
+
+    func contentRecord(id: ContentId) throws -> ContentRecord? {
+        return try withDatabase { database in
+            let statement = try database.prepare("""
+            SELECT id, size, media_id, path, captured FROM content WHERE id = ? LIMIT 1
+            """)
+            statement.bindText(1, id.hex)
+            guard try statement.step() else { return nil }
+            return Store.contentRecord(from: statement)
+        }
+    }
+
+    func contentRecords(ids: [ContentId]) throws -> [ContentId: ContentRecord] {
+        if ids.isEmpty { return [:] }
+        return try withDatabase { database in
+            let statement = try database.prepare("""
+            SELECT id, size, media_id, path, captured FROM content WHERE id = ? LIMIT 1
+            """)
+            var result: [ContentId: ContentRecord] = [:]
+            for id in ids {
+                statement.reset()
+                statement.clearBindings()
+                statement.bindText(1, id.hex)
+                if try statement.step(), let record = Store.contentRecord(from: statement) {
+                    result[id] = record
+                }
+            }
+            return result
+        }
+    }
+
+    /// 返回 false 表示该内容已经存在（幂等路径）。
+    @discardableResult
+    func insertContent(id: ContentId, size: Int64, mediaId: String?, path: String?, captured: Int64, origin: String) throws -> Bool {
+        return try withDatabase { database in
+            let statement = try database.prepare("""
+            INSERT OR IGNORE INTO content(id, size, media_id, path, captured, origin, added_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            """)
+            statement.bindText(1, id.hex)
+            statement.bindInt64(2, size)
+            if let mediaId = mediaId {
+                statement.bindText(3, mediaId)
+            } else {
+                statement.bindNull(3)
+            }
+            if let path = path {
+                statement.bindText(4, path)
+            } else {
+                statement.bindNull(4)
+            }
+            statement.bindInt64(5, captured)
+            statement.bindText(6, origin)
+            statement.bindInt64(7, Proto.nowMs())
+            try statement.step()
+            return database.changes > 0
+        }
+    }
+
+    func updateContentMediaId(id: ContentId, mediaId: String, path: String?) throws {
+        try withDatabase { database in
+            let statement = try database.prepare("UPDATE content SET media_id = ?, path = ? WHERE id = ?")
+            statement.bindText(1, mediaId)
+            if let path = path {
+                statement.bindText(2, path)
+            } else {
+                statement.bindNull(2)
+            }
+            statement.bindText(3, id.hex)
+            try statement.step()
+        }
+    }
+
+    func deleteContent(id: ContentId) throws {
+        try withDatabase { database in
+            let statement = try database.prepare("DELETE FROM content WHERE id = ?")
+            statement.bindText(1, id.hex)
+            try statement.step()
+        }
+    }
+
+    func contentCount() throws -> Int {
+        return try withDatabase { database in
+            let statement = try database.prepare("SELECT COUNT(*) FROM content")
+            guard try statement.step() else { return 0 }
+            return Int(statement.columnInt64(0))
+        }
+    }
+
+    // MARK: outgoing
+
+    func upsertAssets(_ assets: [AssetSeed]) throws {
+        if assets.isEmpty { return }
+        try withDatabase { database in
+            try database.execute("BEGIN IMMEDIATE;")
+            do {
+                let statement = try database.prepare("""
+                INSERT INTO outgoing(asset_id, size, mtime, content_id, state, fail_count, staged_path, updated_at)
+                VALUES(?, ?, ?, NULL, 'pending', 0, NULL, ?)
+                ON CONFLICT(asset_id) DO UPDATE SET
+                    content_id = CASE WHEN outgoing.mtime = excluded.mtime
+                                       AND (excluded.size = 0 OR outgoing.size = excluded.size)
+                                      THEN outgoing.content_id ELSE NULL END,
+                    state = CASE WHEN outgoing.mtime = excluded.mtime
+                                  AND (excluded.size = 0 OR outgoing.size = excluded.size)
+                                 THEN outgoing.state ELSE 'pending' END,
+                    fail_count = CASE WHEN outgoing.mtime = excluded.mtime
+                                       AND (excluded.size = 0 OR outgoing.size = excluded.size)
+                                      THEN outgoing.fail_count ELSE 0 END,
+                    staged_path = CASE WHEN outgoing.mtime = excluded.mtime
+                                        AND (excluded.size = 0 OR outgoing.size = excluded.size)
+                                       THEN outgoing.staged_path ELSE NULL END,
+                    size = CASE WHEN excluded.size = 0 AND outgoing.size > 0
+                                THEN outgoing.size ELSE excluded.size END,
+                    mtime = excluded.mtime,
+                    updated_at = excluded.updated_at
+                """)
+                let now = Proto.nowMs()
+                for asset in assets {
+                    statement.reset()
+                    statement.clearBindings()
+                    statement.bindText(1, asset.assetId)
+                    statement.bindInt64(2, asset.size)
+                    statement.bindInt64(3, asset.mtime)
+                    statement.bindInt64(4, now)
+                    try statement.step()
+                }
+                try database.execute("COMMIT;")
+            } catch {
+                try? database.execute("ROLLBACK;")
+                throw error
+            }
+        }
+    }
+
+    func unindexedRecords(limit: Int) throws -> [OutgoingRecord] {
+        return try withDatabase { database in
+            let statement = try database.prepare("""
+            SELECT asset_id, size, mtime, content_id, state, fail_count, staged_path
+            FROM outgoing
+            WHERE content_id IS NULL AND state = 'pending'
+            ORDER BY mtime ASC, asset_id ASC
+            LIMIT ?
+            """)
+            statement.bindInt64(1, Int64(limit))
+            var records: [OutgoingRecord] = []
+            while try statement.step() {
+                if let record = Store.outgoingRecord(from: statement) {
+                    records.append(record)
+                }
+            }
+            return records
+        }
+    }
+
+    func setContentId(assetId: String, contentId: ContentId, stagedPath: String?, state: OutgoingState) throws {
+        try withDatabase { database in
+            let statement = try database.prepare("""
+            UPDATE outgoing SET content_id = ?, staged_path = ?, state = ?, updated_at = ? WHERE asset_id = ?
+            """)
+            statement.bindText(1, contentId.hex)
+            if let stagedPath = stagedPath {
+                statement.bindText(2, stagedPath)
+            } else {
+                statement.bindNull(2)
+            }
+            statement.bindText(3, state.rawValue)
+            statement.bindInt64(4, Proto.nowMs())
+            statement.bindText(5, assetId)
+            try statement.step()
+        }
+    }
+
+    func setState(assetId: String, state: OutgoingState, failCount: Int? = nil) throws {
+        try withDatabase { database in
+            let statement: SQLiteStatement
+            if let failCount = failCount {
+                statement = try database.prepare("""
+                UPDATE outgoing SET state = ?, fail_count = ?, updated_at = ? WHERE asset_id = ?
+                """)
+                statement.bindText(1, state.rawValue)
+                statement.bindInt64(2, Int64(failCount))
+                statement.bindInt64(3, Proto.nowMs())
+                statement.bindText(4, assetId)
+            } else {
+                statement = try database.prepare("""
+                UPDATE outgoing SET state = ?, updated_at = ? WHERE asset_id = ?
+                """)
+                statement.bindText(1, state.rawValue)
+                statement.bindInt64(2, Proto.nowMs())
+                statement.bindText(3, assetId)
+            }
+            try statement.step()
+        }
+    }
+
+    func setStagedPath(assetId: String, path: String?) throws {
+        try withDatabase { database in
+            let statement = try database.prepare("UPDATE outgoing SET staged_path = ? WHERE asset_id = ?")
+            if let path = path {
+                statement.bindText(1, path)
+            } else {
+                statement.bindNull(1)
+            }
+            statement.bindText(2, assetId)
+            try statement.step()
+        }
+    }
+
+    /// PHAssetResource.fileSize 对 iCloud 资源可能为 0，算完指纹后用真实长度覆盖。
+    func updateOutgoingSize(assetId: String, size: Int64) throws {
+        try withDatabase { database in
+            let statement = try database.prepare("UPDATE outgoing SET size = ?, updated_at = ? WHERE asset_id = ?")
+            statement.bindInt64(1, size)
+            statement.bindInt64(2, Proto.nowMs())
+            statement.bindText(3, assetId)
+            try statement.step()
+        }
+    }
+
+    /// 新一轮会话开始时调用：
+    /// - 已算出指纹的 failed/uploading/need_upload → need_upload
+    /// - 还没有指纹的 failed（索引连续失败）→ pending，让索引流水线重试
+    func resetFailedAndInterrupted() throws {
+        try withDatabase { database in
+            let statement = try database.prepare("""
+            UPDATE outgoing
+            SET state = CASE WHEN content_id IS NULL THEN 'pending' ELSE 'need_upload' END,
+                fail_count = 0,
+                updated_at = ?
+            WHERE state IN ('failed', 'uploading', 'need_upload')
+            """)
+            statement.bindInt64(1, Proto.nowMs())
+            try statement.step()
+        }
+    }
+
+    /// 索引阶段连续失败、还没有指纹的条目，在流水线重启时允许再试。
+    func retryFailedIndexing() throws {
+        try withDatabase { database in
+            let statement = try database.prepare("""
+            UPDATE outgoing SET state = 'pending', fail_count = 0, updated_at = ?
+            WHERE state = 'failed' AND content_id IS NULL
+            """)
+            statement.bindInt64(1, Proto.nowMs())
+            try statement.step()
+        }
+    }
+
+    func queryCandidates(limit: Int) throws -> [OutgoingRecord] {
+        return try withDatabase { database in
+            let statement = try database.prepare("""
+            SELECT asset_id, size, mtime, content_id, state, fail_count, staged_path
+            FROM outgoing
+            WHERE content_id IS NOT NULL AND state IN ('hashed', 'need_upload')
+            ORDER BY updated_at ASC, asset_id ASC
+            LIMIT ?
+            """)
+            statement.bindInt64(1, Int64(limit))
+            var records: [OutgoingRecord] = []
+            while try statement.step() {
+                if let record = Store.outgoingRecord(from: statement) {
+                    records.append(record)
+                }
+            }
+            return records
+        }
+    }
+
+    func nextNeedUpload() throws -> OutgoingRecord? {
+        return try withDatabase { database in
+            let statement = try database.prepare("""
+            SELECT asset_id, size, mtime, content_id, state, fail_count, staged_path
+            FROM outgoing
+            WHERE content_id IS NOT NULL AND state = 'need_upload'
+            ORDER BY updated_at ASC, asset_id ASC
+            LIMIT 1
+            """)
+            guard try statement.step() else { return nil }
+            return Store.outgoingRecord(from: statement)
+        }
+    }
+
+    func outgoingRecord(assetId: String) throws -> OutgoingRecord? {
+        return try withDatabase { database in
+            let statement = try database.prepare("""
+            SELECT asset_id, size, mtime, content_id, state, fail_count, staged_path
+            FROM outgoing WHERE asset_id = ? LIMIT 1
+            """)
+            statement.bindText(1, assetId)
+            guard try statement.step() else { return nil }
+            return Store.outgoingRecord(from: statement)
+        }
+    }
+
+    func deleteOutgoing(assetId: String) throws {
+        try withDatabase { database in
+            let statement = try database.prepare("DELETE FROM outgoing WHERE asset_id = ?")
+            statement.bindText(1, assetId)
+            try statement.step()
+        }
+    }
+
+    func unindexedCount() throws -> Int {
+        return try withDatabase { database in
+            let statement = try database.prepare("""
+            SELECT COUNT(*) FROM outgoing WHERE content_id IS NULL AND state = 'pending'
+            """)
+            guard try statement.step() else { return 0 }
+            return Int(statement.columnInt64(0))
+        }
+    }
+
+    func outgoingCount() throws -> Int {
+        return try withDatabase { database in
+            let statement = try database.prepare("SELECT COUNT(*) FROM outgoing")
+            guard try statement.step() else { return 0 }
+            return Int(statement.columnInt64(0))
+        }
+    }
+
+    func bumpFailCount(assetId: String) throws -> Int {
+        return try withDatabase { database in
+            let update = try database.prepare("""
+            UPDATE outgoing SET fail_count = fail_count + 1, updated_at = ? WHERE asset_id = ?
+            """)
+            update.bindInt64(1, Proto.nowMs())
+            update.bindText(2, assetId)
+            try update.step()
+
+            let select = try database.prepare("SELECT fail_count FROM outgoing WHERE asset_id = ?")
+            select.bindText(1, assetId)
+            guard try select.step() else { return 0 }
+            return Int(select.columnInt64(0))
+        }
+    }
+
+    func stats() throws -> OutgoingStats {
+        return try withDatabase { database in
+            let totalStatement = try database.prepare("""
+            SELECT COUNT(*), COALESCE(SUM(size), 0) FROM outgoing
+            """)
+            let totalFiles: Int
+            let totalBytes: Int64
+            if try totalStatement.step() {
+                totalFiles = Int(totalStatement.columnInt64(0))
+                totalBytes = totalStatement.columnInt64(1)
+            } else {
+                totalFiles = 0
+                totalBytes = 0
+            }
+
+            let doneStatement = try database.prepare("""
+            SELECT COUNT(*), COALESCE(SUM(size), 0) FROM outgoing WHERE state IN ('done', 'present')
+            """)
+            let doneFiles: Int
+            let doneBytes: Int64
+            if try doneStatement.step() {
+                doneFiles = Int(doneStatement.columnInt64(0))
+                doneBytes = doneStatement.columnInt64(1)
+            } else {
+                doneFiles = 0
+                doneBytes = 0
+            }
+
+            let pendingStatement = try database.prepare("""
+            SELECT COUNT(*) FROM outgoing WHERE content_id IS NULL OR state IN ('need_upload', 'uploading')
+            """)
+            var pendingFiles = 0
+            if try pendingStatement.step() {
+                pendingFiles = Int(pendingStatement.columnInt64(0))
+            }
+
+            let hashedStatement = try database.prepare("""
+            SELECT COUNT(*) FROM outgoing WHERE content_id IS NOT NULL
+            """)
+            var indexedFiles = 0
+            if try hashedStatement.step() {
+                indexedFiles = Int(hashedStatement.columnInt64(0))
+            }
+
+            return OutgoingStats(
+                totalFiles: totalFiles,
+                doneFiles: doneFiles,
+                totalBytes: totalBytes,
+                doneBytes: doneBytes,
+                pendingFiles: pendingFiles,
+                indexedFiles: indexedFiles
+            )
+        }
+    }
+
+    // MARK: transfer_journal（仅 UI/崩溃清理，不参与偏移计算）
+
+    func upsertJournal(_ record: JournalRecord) throws {
+        try withDatabase { database in
+            let statement = try database.prepare("""
+            INSERT OR REPLACE INTO transfer_journal(content_id, device, name, size, received, started_at, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            """)
+            statement.bindText(1, record.contentId.hex)
+            statement.bindText(2, record.device)
+            statement.bindText(3, record.name)
+            statement.bindInt64(4, record.size)
+            statement.bindInt64(5, record.received)
+            statement.bindInt64(6, record.startedAt)
+            statement.bindInt64(7, record.updatedAt)
+            try statement.step()
+        }
+    }
+
+    func updateJournalProgress(id: ContentId, received: Int64) throws {
+        try withDatabase { database in
+            let statement = try database.prepare("UPDATE transfer_journal SET received = ?, updated_at = ? WHERE content_id = ?")
+            statement.bindInt64(1, received)
+            statement.bindInt64(2, Proto.nowMs())
+            statement.bindText(3, id.hex)
+            try statement.step()
+        }
+    }
+
+    func deleteJournal(id: ContentId) throws {
+        try withDatabase { database in
+            let statement = try database.prepare("DELETE FROM transfer_journal WHERE content_id = ?")
+            statement.bindText(1, id.hex)
+            try statement.step()
+        }
+    }
+
+    func journalRecords() throws -> [JournalRecord] {
+        return try withDatabase { database in
+            let statement = try database.prepare("""
+            SELECT content_id, device, name, size, received, started_at, updated_at
+            FROM transfer_journal ORDER BY updated_at ASC
+            """)
+            var records: [JournalRecord] = []
+            while try statement.step() {
+                guard let idText = statement.columnText(0), let id = ContentId(hex: idText) else { continue }
+                let device = statement.columnText(1) ?? ""
+                let name = statement.columnText(2) ?? ""
+                let size = statement.columnInt64(3)
+                let received = statement.columnInt64(4)
+                let startedAt = statement.columnInt64(5)
+                let updatedAt = statement.columnInt64(6)
+                records.append(JournalRecord(
+                    contentId: id,
+                    device: device,
+                    name: name,
+                    size: size,
+                    received: received,
+                    startedAt: startedAt,
+                    updatedAt: updatedAt
+                ))
+            }
+            return records
+        }
+    }
+
+    // MARK: settings
+
+    func getSetting(_ key: String) throws -> String? {
+        return try withDatabase { database in
+            let statement = try database.prepare("SELECT value FROM settings WHERE key = ? LIMIT 1")
+            statement.bindText(1, key)
+            guard try statement.step() else { return nil }
+            return statement.columnText(0)
+        }
+    }
+
+    func setSetting(_ key: String, value: String) throws {
+        try withDatabase { database in
+            let statement = try database.prepare("""
+            INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)
+            """)
+            statement.bindText(1, key)
+            statement.bindText(2, value)
+            try statement.step()
+        }
+    }
+
+    // MARK: 行映射
+
+    private static func contentRecord(from statement: SQLiteStatement) -> ContentRecord? {
+        guard let idText = statement.columnText(0), let id = ContentId(hex: idText) else {
+            return nil
+        }
+        return ContentRecord(
+            id: id,
+            size: statement.columnInt64(1),
+            mediaId: statement.columnText(2),
+            path: statement.columnText(3),
+            captured: statement.columnInt64(4)
+        )
+    }
+
+    private static func outgoingRecord(from statement: SQLiteStatement) -> OutgoingRecord? {
+        guard let assetId = statement.columnText(0) else { return nil }
+        var contentId: ContentId?
+        if let text = statement.columnText(3) {
+            contentId = ContentId(hex: text)
+        }
+        return OutgoingRecord(
+            assetId: assetId,
+            size: statement.columnInt64(1),
+            mtime: statement.columnInt64(2),
+            contentId: contentId,
+            state: OutgoingState.parse(statement.columnText(4) ?? "pending"),
+            failCount: Int(statement.columnInt64(5)),
+            stagedPath: statement.columnText(6)
+        )
+    }
+}

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.GalleryCAT" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#1F6FEB</item>
+        <item name="android:statusBarColor">#101418</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

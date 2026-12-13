@@ -1,0 +1,354 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		48C5ACB389F237CA7FFDB394 /* CryptoBox.swift in Sources */ = {isa = PBXBuildFile; fileRef = D51FDB9DDCF2D28CC9E7FF67 /* CryptoBox.swift */; };
+		60159B5A885705AB07933DA5 /* Hasher.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2F5A9385E1709BEA22C0441 /* Hasher.swift */; };
+		380F39C3F0918A6E0F2878E0 /* Library.swift in Sources */ = {isa = PBXBuildFile; fileRef = B016051331CC97B6A3F8BDA5 /* Library.swift */; };
+		27E9296F28983B8BEB196A0C /* Proto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58736C419B7EDD6C4CA4756A /* Proto.swift */; };
+		019525B969124F7B11A9FECB /* Store.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0EF33715D21B16568F51D7D /* Store.swift */; };
+		F0886CA0F3FC768136CD6304 /* Discovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7E2D111732D3389CECFD25A /* Discovery.swift */; };
+		76F511E436726294556E344E /* Receiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC5F982DD4C6224FF59FC5F2 /* Receiver.swift */; };
+		C1FA5B7D59F25ADECB5116CE /* Sender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 068E9151AE6577BDB6BBE0F4 /* Sender.swift */; };
+		00626322A8B9F435D04CE73E /* Session.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09A9D9F2F6FA5CE09A7A96FC /* Session.swift */; };
+		29F546527A14167C163D841B /* SyncEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF6BB8027EBDEEECEC6FCBA5 /* SyncEngine.swift */; };
+		F221B723C625E413158BECE1 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5215693CD4C3236FBAD9EA0 /* AppModel.swift */; };
+		485AF43AAA3101B5A113C949 /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B03F4940E3A9595931D22F7 /* Components.swift */; };
+		AD31FAD38C60D8F585B9E012 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E6407E1A918CB07A1FBFBE7 /* ContentView.swift */; };
+		C53FD018DD7995E07CEF388C /* GalleryCATApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE415219879C34F00AF7F5C9 /* GalleryCATApp.swift */; };
+		561B58637145EEE72EB8BFE1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = DD93CC5DE01149C7BAF9E5EC; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		D51FDB9DDCF2D28CC9E7FF67 /* CryptoBox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CryptoBox.swift; sourceTree = "<group>"; };
+		A2F5A9385E1709BEA22C0441 /* Hasher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Hasher.swift; sourceTree = "<group>"; };
+		B016051331CC97B6A3F8BDA5 /* Library.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Library.swift; sourceTree = "<group>"; };
+		58736C419B7EDD6C4CA4756A /* Proto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Proto.swift; sourceTree = "<group>"; };
+		E0EF33715D21B16568F51D7D /* Store.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Store.swift; sourceTree = "<group>"; };
+		E7E2D111732D3389CECFD25A /* Discovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Discovery.swift; sourceTree = "<group>"; };
+		BC5F982DD4C6224FF59FC5F2 /* Receiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Receiver.swift; sourceTree = "<group>"; };
+		068E9151AE6577BDB6BBE0F4 /* Sender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sender.swift; sourceTree = "<group>"; };
+		09A9D9F2F6FA5CE09A7A96FC /* Session.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Session.swift; sourceTree = "<group>"; };
+		AF6BB8027EBDEEECEC6FCBA5 /* SyncEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncEngine.swift; sourceTree = "<group>"; };
+		EA80AE4ACA196EA77E406348 /* GalleryCAT-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GalleryCAT-Bridging-Header.h; sourceTree = "<group>"; };
+		C5215693CD4C3236FBAD9EA0 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		0B03F4940E3A9595931D22F7 /* Components.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components.swift; sourceTree = "<group>"; };
+		8E6407E1A918CB07A1FBFBE7 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		FE415219879C34F00AF7F5C9 /* GalleryCATApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryCATApp.swift; sourceTree = "<group>"; };
+		9C8292FC2E6B2C0A35BE1AAF /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		EA277300CB0C81A83E42B7F8 /* GalleryCAT.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = GalleryCAT.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		EA8594C83D82D703505DFABE /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		6E70A43BB2A86C2FB42ECCF2 = {
+			isa = PBXGroup;
+			children = (
+				D92530078FEFEA85BB97BFA8 /* GalleryCAT */,
+				8241ED42B56CC1DA7F726566 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		8241ED42B56CC1DA7F726566 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				EA277300CB0C81A83E42B7F8 /* GalleryCAT.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		D92530078FEFEA85BB97BFA8 /* GalleryCAT */ = {
+			isa = PBXGroup;
+			children = (
+				DD93CC5DE01149C7BAF9E5EC,
+				305920F61C34DEA335A6BCAB,
+				FDCC0840ABA61F5805E0FCD3,
+				95A821F468BEE13B0BD9C651,
+				EF030ED8D4243898B27147A6,
+				FE415219879C34F00AF7F5C9,
+				9C8292FC2E6B2C0A35BE1AAF,
+			);
+			path = GalleryCAT;
+			sourceTree = "<group>";
+		};
+		DD93CC5DE01149C7BAF9E5EC /* Assets.xcassets */ = {
+			isa = PBXGroup;
+			children = (
+				FE8AAF3C6369EB5F52D57125,
+				6CAB959EC34D0D8EE77151CB,
+			);
+			path = Assets.xcassets;
+			sourceTree = "<group>";
+		};
+		FE8AAF3C6369EB5F52D57125 /* AccentColor.colorset */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = AccentColor.colorset;
+			sourceTree = "<group>";
+		};
+		6CAB959EC34D0D8EE77151CB /* AppIcon.appiconset */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = AppIcon.appiconset;
+			sourceTree = "<group>";
+		};
+		305920F61C34DEA335A6BCAB /* Core */ = {
+			isa = PBXGroup;
+			children = (
+				D51FDB9DDCF2D28CC9E7FF67,
+				A2F5A9385E1709BEA22C0441,
+				B016051331CC97B6A3F8BDA5,
+				58736C419B7EDD6C4CA4756A,
+				E0EF33715D21B16568F51D7D,
+			);
+			path = Core;
+			sourceTree = "<group>";
+		};
+		FDCC0840ABA61F5805E0FCD3 /* Net */ = {
+			isa = PBXGroup;
+			children = (
+				E7E2D111732D3389CECFD25A,
+				BC5F982DD4C6224FF59FC5F2,
+				068E9151AE6577BDB6BBE0F4,
+				09A9D9F2F6FA5CE09A7A96FC,
+				AF6BB8027EBDEEECEC6FCBA5,
+			);
+			path = Net;
+			sourceTree = "<group>";
+		};
+		95A821F468BEE13B0BD9C651 /* Support */ = {
+			isa = PBXGroup;
+			children = (
+				EA80AE4ACA196EA77E406348,
+			);
+			path = Support;
+			sourceTree = "<group>";
+		};
+		EF030ED8D4243898B27147A6 /* UI */ = {
+			isa = PBXGroup;
+			children = (
+				C5215693CD4C3236FBAD9EA0,
+				0B03F4940E3A9595931D22F7,
+				8E6407E1A918CB07A1FBFBE7,
+			);
+			path = UI;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		49E5C0EFA8FFA6EF96D96AAB /* GalleryCAT */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 710E4C902EAB327A675B770E /* Build configuration list for PBXNativeTarget "GalleryCAT" */;
+			buildPhases = (
+				80DAA310FC779194862C0D32 /* Sources */,
+				EA8594C83D82D703505DFABE /* Frameworks */,
+				16B6DB84760A9CCAF0F0E448 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = GalleryCAT;
+			productName = GalleryCAT;
+			productReference = EA277300CB0C81A83E42B7F8 /* GalleryCAT.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		6E8AD835F7BEBD873C4F836D /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1500;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					49E5C0EFA8FFA6EF96D96AAB = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = AC4D63F12EBBDCB32DFBA89F /* Build configuration list for PBXProject "GalleryCAT" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 6E70A43BB2A86C2FB42ECCF2;
+			productRefGroup = 8241ED42B56CC1DA7F726566 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				49E5C0EFA8FFA6EF96D96AAB /* GalleryCAT */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		16B6DB84760A9CCAF0F0E448 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				561B58637145EEE72EB8BFE1,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		80DAA310FC779194862C0D32 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				48C5ACB389F237CA7FFDB394 /* CryptoBox.swift in Sources */,
+				60159B5A885705AB07933DA5 /* Hasher.swift in Sources */,
+				380F39C3F0918A6E0F2878E0 /* Library.swift in Sources */,
+				27E9296F28983B8BEB196A0C /* Proto.swift in Sources */,
+				019525B969124F7B11A9FECB /* Store.swift in Sources */,
+				F0886CA0F3FC768136CD6304 /* Discovery.swift in Sources */,
+				76F511E436726294556E344E /* Receiver.swift in Sources */,
+				C1FA5B7D59F25ADECB5116CE /* Sender.swift in Sources */,
+				00626322A8B9F435D04CE73E /* Session.swift in Sources */,
+				29F546527A14167C163D841B /* SyncEngine.swift in Sources */,
+				F221B723C625E413158BECE1 /* AppModel.swift in Sources */,
+				485AF43AAA3101B5A113C949 /* Components.swift in Sources */,
+				AD31FAD38C60D8F585B9E012 /* ContentView.swift in Sources */,
+				C53FD018DD7995E07CEF388C /* GalleryCATApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		64709C05FD3E8D2FCB9AC2AD /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				ENABLE_BITCODE = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				SDKROOT = iphoneos;
+				SWIFT_STRICT_CONCURRENCY = minimal;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		03E09CFA6F3B6CA7574DF724 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				ENABLE_BITCODE = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				SDKROOT = iphoneos;
+				SWIFT_STRICT_CONCURRENCY = minimal;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		E4F48ED8A0F37272F3B8ECE2 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = GalleryCAT/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lsqlite3",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.gallerycat.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "GalleryCAT/Support/GalleryCAT-Bridging-Header.h";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		E4931CEBE8F336DFB9CF52BD /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = GalleryCAT/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lsqlite3",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.gallerycat.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "GalleryCAT/Support/GalleryCAT-Bridging-Header.h";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AC4D63F12EBBDCB32DFBA89F /* Build configuration list for PBXProject "GalleryCAT" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				64709C05FD3E8D2FCB9AC2AD /* Debug */,
+				03E09CFA6F3B6CA7574DF724 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		710E4C902EAB327A675B770E /* Build configuration list for PBXNativeTarget "GalleryCAT" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E4F48ED8A0F37272F3B8ECE2 /* Debug */,
+				E4931CEBE8F336DFB9CF52BD /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 6E8AD835F7BEBD873C4F836D /* Project object */;
+}

@@ -1,0 +1,15 @@
+# 构建产物与本机工具链（不应提交）
+.toolchain/
+.tmp/
+.gradle-home/
+.android-home/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+ios/build/
+ios/*.xcodeproj/project.xcworkspace/xcuserdata/
+ios/*.xcodeproj/xcuserdata/
+**/*.iml
+.DS_Store
+*.hprof

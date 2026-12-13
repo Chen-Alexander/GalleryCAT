@@ -1,0 +1,1054 @@
+// Sender.swift
+// 职责：INITIATOR 侧逻辑 —— 本地媒体索引/指纹流水线（Staging + IndexPipeline）
+//        与逐文件上传状态机（Sender：QUERY → PUT_BEGIN → DATA → PUT_END → PUT_ACK）。
+//        索引与上传在不同队列并行，发送状态全部持久化到 outgoing 表。
+
+import Foundation
+
+// MARK: - 发送进度
+
+struct SyncProgress {
+    let peerName: String
+    let phase: String
+    let doneFiles: Int
+    let totalFiles: Int
+    let doneBytes: Int64
+    let totalBytes: Int64
+    let currentFilename: String?
+    let currentBytesSent: Int64
+    let currentBytesTotal: Int64
+}
+
+// MARK: - 暂存目录
+
+/// 原图下载到 Caches/GalleryCAT/Staging/<sha256(assetId)>.bin。
+/// 命名只用于本地暂存，不参与去重；删除后可按 assetId 重新下载。
+final class Staging {
+    let root: URL
+    private let lock = NSLock()
+    private var protectedPaths: Set<String> = []
+
+    init() throws {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        root = caches.appendingPathComponent(Proto.stagingDirectoryName, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: nil)
+    }
+
+    func url(forAssetId assetId: String) -> URL {
+        let name = CryptoBox.sha256Hex(assetId)
+        return root.appendingPathComponent(name + ".bin")
+    }
+
+    func protect(_ url: URL) {
+        lock.lock()
+        protectedPaths.insert(url.path)
+        lock.unlock()
+    }
+
+    func unprotect(_ url: URL) {
+        lock.lock()
+        protectedPaths.remove(url.path)
+        lock.unlock()
+    }
+
+    /// 超过预算时按修改时间从旧到新删除（跳过正在上传的文件）。
+    func prune(maxBytes: Int64) {
+        let fileManager = FileManager.default
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        lock.lock()
+        let protectedNow = protectedPaths
+        lock.unlock()
+
+        var entries: [(url: URL, size: Int64, date: Date)] = []
+        var total: Int64 = 0
+        for url in urls {
+            guard url.pathExtension == "bin" else { continue }
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(values?.fileSize ?? 0)
+            let date = values?.contentModificationDate ?? Date.distantPast
+            total += size
+            entries.append((url, size, date))
+        }
+        if total <= maxBytes { return }
+
+        entries.sort { $0.date < $1.date }
+        for entry in entries {
+            if total <= maxBytes { break }
+            if protectedNow.contains(entry.url.path) { continue }
+            // 5 分钟内新写入的文件不删，避免和正在开始的发送竞争。
+            if Date().timeIntervalSince(entry.date) < 300 { continue }
+            if (try? fileManager.removeItem(at: entry.url)) != nil {
+                total -= entry.size
+            }
+        }
+    }
+}
+
+// MARK: - 索引 / 指纹流水线
+
+final class IndexPipeline {
+    struct Progress {
+        let totalAssets: Int
+        let indexedAssets: Int
+        let pendingAssets: Int
+        let currentName: String?
+        let downloading: Bool
+        let downloadProgress: Double
+    }
+
+    var onProgress: ((Progress) -> Void)?
+    var onLog: ((String) -> Void)?
+    var onICloudProgress: ((String, Double) -> Void)?
+    /// 基线索引首次完成（扫描完成且所有资产都有指纹）时回调一次。
+    var onBaselineCompleted: ((TimeInterval) -> Void)?
+
+    private let store: Store
+    private let library: Library
+    private let staging: Staging
+    private let queue = DispatchQueue(label: "com.gallerycat.pipeline", qos: .utility)
+    private let lock = NSLock()
+    private let progressLock = NSLock()
+
+    private var running = false
+    private var loopActive = false
+    private var needsScan = true
+    private var scanCount = 0
+    private var baselineReported = false
+    private var attemptCounts: [String: Int] = [:]
+    private var lastDownloadReport = Date.distantPast
+    private let stagingBudget: Int64 = 4 * 1024 * 1024 * 1024
+    private var bytesSincePrune: Int64 = 0
+    private var didInitialPrune = false
+
+    init(store: Store, library: Library, staging: Staging) {
+        self.store = store
+        self.library = library
+        self.staging = staging
+    }
+
+    // MARK: 控制
+
+    func start() {
+        lock.lock()
+        running = true
+        let shouldSpawn = !loopActive
+        if shouldSpawn {
+            loopActive = true
+        }
+        lock.unlock()
+        if shouldSpawn {
+            queue.async {
+                self.runLoop()
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        running = false
+        lock.unlock()
+    }
+
+    func requestRescan() {
+        lock.lock()
+        needsScan = true
+        running = true
+        let shouldSpawn = !loopActive
+        if shouldSpawn {
+            loopActive = true
+        }
+        lock.unlock()
+        if shouldSpawn {
+            queue.async {
+                self.runLoop()
+            }
+        }
+    }
+
+    func isActive() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
+
+    func hasPendingWork() -> Bool {
+        // 首次扫描尚未完成时，发送端必须等一等，否则会在空库上误判"同步完成"。
+        if !hasCompletedScan() { return true }
+        return ((try? store.unindexedCount()) ?? 0) > 0
+    }
+
+    func hasCompletedScan() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return scanCount > 0
+    }
+
+    // MARK: 主循环
+
+    private var isRunningFlag: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
+
+    private func consumeScanRequest() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if needsScan {
+            needsScan = false
+            return true
+        }
+        return false
+    }
+
+    private func runLoop() {
+        while true {
+            lock.lock()
+            let keepRunning = running
+            if !keepRunning {
+                loopActive = false
+                lock.unlock()
+                break
+            }
+            lock.unlock()
+
+            var didWork = false
+            if !didInitialPrune {
+                didInitialPrune = true
+                staging.prune(maxBytes: stagingBudget)
+                try? store.retryFailedIndexing()
+            }
+            if consumeScanRequest() {
+                do {
+                    try scanLibrary()
+                    didWork = true
+                } catch {
+                    onLog?("刷新媒体列表失败：\(error)")
+                }
+            }
+            if isRunningFlag {
+                do {
+                    if try processBatch() {
+                        didWork = true
+                    }
+                } catch {
+                    onLog?("索引流水线异常：\(error)")
+                }
+            }
+            checkBaselineCompletion()
+            if !didWork {
+                Thread.sleep(forTimeInterval: 1.2)
+            }
+        }
+        publishProgress(currentName: nil, downloading: false, fraction: 0)
+    }
+
+    /// 基线索引完成 = 本进程完成过一次全库扫描，且所有资产都已算出指纹。
+    private func checkBaselineCompletion() {
+        guard !baselineReported, hasCompletedScan() else { return }
+        guard let stats = try? store.stats() else { return }
+        if stats.totalFiles == stats.indexedFiles {
+            baselineReported = true
+            onLog?("基线索引完成（\(stats.indexedFiles) 项）")
+            onBaselineCompleted?(Date().timeIntervalSince1970)
+        }
+    }
+
+    private func scanLibrary() throws {
+        let status = library.authorizationStatus()
+        guard status == .authorized || status == .limited else {
+            throw LibraryError.permissionDenied
+        }
+        let assets = library.fetchAllMetadata()
+        var seeds: [AssetSeed] = []
+        seeds.reserveCapacity(assets.count)
+        for asset in assets {
+            seeds.append(AssetSeed(assetId: asset.assetId, size: asset.size, mtime: asset.mtimeSeconds))
+        }
+        try store.upsertAssets(seeds)
+        lock.lock()
+        scanCount += 1
+        lock.unlock()
+        onLog?("媒体列表已刷新：共 \(seeds.count) 项")
+        publishProgress(currentName: nil, downloading: false, fraction: 0)
+    }
+
+    private func processBatch() throws -> Bool {
+        let records = try store.unindexedRecords(limit: 6)
+        if records.isEmpty { return false }
+
+        for record in records {
+            if !isRunningFlag { return true }
+            let metadata = library.metadata(forAssetId: record.assetId)
+            let filename = metadata?.filename ?? record.assetId
+            let stagedURL = staging.url(forAssetId: record.assetId)
+
+            publishProgress(currentName: filename, downloading: true, fraction: 0)
+            do {
+                _ = try library.stage(assetId: record.assetId, to: stagedURL, onProgress: { [weak self] fraction in
+                    self?.reportDownload(filename: filename, fraction: fraction)
+                })
+            } catch {
+                let attempts = (attemptCounts[record.assetId] ?? 0) + 1
+                attemptCounts[record.assetId] = attempts
+                onLog?("读取原图失败（\(filename)）：\(error)")
+                if attempts >= 3 {
+                    attemptCounts.removeValue(forKey: record.assetId)
+                    try? store.setState(assetId: record.assetId, state: .failed, failCount: attempts)
+                }
+                continue
+            }
+            attemptCounts.removeValue(forKey: record.assetId)
+            publishProgress(currentName: filename, downloading: false, fraction: 1)
+
+            let contentId: ContentId
+            do {
+                contentId = try ContentFingerprint.computeFile(at: stagedURL)
+            } catch {
+                let attempts = (attemptCounts[record.assetId] ?? 0) + 1
+                attemptCounts[record.assetId] = attempts
+                onLog?("计算指纹失败（\(filename)）：\(error)")
+                if attempts >= 3 {
+                    attemptCounts.removeValue(forKey: record.assetId)
+                    try? store.setState(assetId: record.assetId, state: .failed, failCount: attempts)
+                }
+                continue
+            }
+
+            let actualSize = contentId.sizeInt64 ?? record.size
+            try store.setContentId(assetId: record.assetId, contentId: contentId, stagedPath: stagedURL.path, state: .hashed)
+            try store.updateOutgoingSize(assetId: record.assetId, size: actualSize)
+            try store.insertContent(
+                id: contentId,
+                size: actualSize,
+                mediaId: record.assetId,
+                path: nil,
+                captured: metadata?.capturedMs ?? 0,
+                origin: "local"
+            )
+            bytesSincePrune += actualSize
+            if bytesSincePrune >= 512 * 1024 * 1024 {
+                bytesSincePrune = 0
+                staging.prune(maxBytes: stagingBudget)
+            }
+            publishProgress(currentName: filename, downloading: false, fraction: 1)
+        }
+        return true
+    }
+
+    private func publishProgress(currentName: String?, downloading: Bool, fraction: Double) {
+        guard let stats = try? store.stats() else { return }
+        let progress = Progress(
+            totalAssets: stats.totalFiles,
+            indexedAssets: stats.indexedFiles,
+            pendingAssets: stats.pendingFiles,
+            currentName: currentName,
+            downloading: downloading,
+            downloadProgress: fraction
+        )
+        onProgress?(progress)
+    }
+
+    private func reportDownload(filename: String, fraction: Double) {
+        progressLock.lock()
+        let now = Date()
+        if now.timeIntervalSince(lastDownloadReport) < 0.2 {
+            progressLock.unlock()
+            return
+        }
+        lastDownloadReport = now
+        progressLock.unlock()
+        onICloudProgress?(filename, fraction)
+    }
+}
+
+// MARK: - 上传器
+
+final class Sender {
+    enum Outcome {
+        case completed
+        case pausedNoSpace
+        case authFailed
+        case permissionDenied
+        case unsupportedVersion
+        case disconnected(String)
+        case failed(String)
+        case cancelled
+    }
+
+    var onProgress: ((SyncProgress) -> Void)?
+    var onOutcome: ((Outcome) -> Void)?
+    var onLog: ((String) -> Void)?
+
+    private enum Phase: Equatable {
+        case idle
+        case querying
+        case awaitingResume
+        case streaming
+        case awaitingAck
+        case finishing
+        case done
+    }
+
+    private final class UploadContext {
+        let record: OutgoingRecord
+        let contentId: ContentId
+        let stagedURL: URL
+        let filename: String
+        let mimeType: String
+        let capturedMs: Int64
+        let declaredSize: Int64
+        var handle: FileHandle?
+        var nextOffset: Int64 = 0
+        var inflight = 0
+        var endSent = false
+
+        init(
+            record: OutgoingRecord,
+            contentId: ContentId,
+            stagedURL: URL,
+            filename: String,
+            mimeType: String,
+            capturedMs: Int64,
+            declaredSize: Int64
+        ) {
+            self.record = record
+            self.contentId = contentId
+            self.stagedURL = stagedURL
+            self.filename = filename
+            self.mimeType = mimeType
+            self.capturedMs = capturedMs
+            self.declaredSize = declaredSize
+        }
+    }
+
+    private let store: Store
+    private let library: Library
+    private let staging: Staging
+    private let pipeline: IndexPipeline
+    private let localName: String
+    private let queue = DispatchQueue(label: "com.gallerycat.sender")
+
+    private weak var session: Session?
+    private var peerName = ""
+    private var running = false
+    private var phase: Phase = .idle
+    private var pendingQuery: [OutgoingRecord] = []
+    private var current: UploadContext?
+    private var statsTimer: DispatchSourceTimer?
+    private var watchdog: DispatchWorkItem?
+    private var emptyPolls = 0
+
+    init(store: Store, library: Library, staging: Staging, pipeline: IndexPipeline, localName: String) {
+        self.store = store
+        self.library = library
+        self.staging = staging
+        self.pipeline = pipeline
+        self.localName = localName
+    }
+
+    // MARK: 生命周期
+
+    func start(session: Session, peerName: String) {
+        queue.async {
+            guard !self.running else { return }
+            self.session = session
+            self.peerName = peerName
+            self.running = true
+            self.phase = .idle
+            do {
+                try self.store.resetFailedAndInterrupted()
+            } catch {
+                self.onLog?("重置发送状态失败：\(error)")
+            }
+            self.startStatsTimer()
+            self.onLog?("开始同步到 \(peerName)")
+            self.pumpQuery()
+        }
+    }
+
+    func stop() {
+        queue.async {
+            self.shutdown(reason: nil)
+        }
+    }
+
+    func sessionClosed() {
+        queue.async {
+            self.shutdown(reason: nil)
+        }
+    }
+
+    private func shutdown(reason: String?) {
+        if !running && phase == .done { return }
+        running = false
+        statsTimer?.cancel()
+        statsTimer = nil
+        cancelWatchdog()
+        if let context = current {
+            closeContext(context)
+            current = nil
+        }
+        phase = .done
+        if let reason = reason {
+            onLog?(reason)
+        }
+    }
+
+    // MARK: 帧入口（由 SyncEngine 转发）
+
+    func handleFrame(type: FrameType, body: Data) {
+        queue.async {
+            switch type {
+            case .queryResult:
+                self.handleQueryResult(body: body)
+            case .putResume:
+                self.handlePutResume(body: body)
+            case .putACK:
+                self.handlePutAck(body: body)
+            case .putFail:
+                self.handlePutFail(body: body)
+            default:
+                self.onLog?("发送端忽略帧：\(type.debugName)")
+            }
+        }
+    }
+
+    // MARK: QUERY
+
+    private func pumpQuery() {
+        guard running, phase == .idle else { return }
+        do {
+            let rows = try store.queryCandidates(limit: Proto.maxQueryCount)
+            if rows.isEmpty {
+                if pipeline.hasPendingWork() && emptyPolls < 120 {
+                    emptyPolls += 1
+                    reportProgress(phaseText: "等待索引完成…")
+                    queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                        self?.pumpQuery()
+                    }
+                } else {
+                    finishCompleted()
+                }
+                return
+            }
+            emptyPolls = 0
+            let candidates = rows.filter { $0.contentId != nil }
+            if candidates.isEmpty {
+                finishCompleted()
+                return
+            }
+            pendingQuery = candidates
+            phase = .querying
+
+            let writer = ByteWriter(capacity: 4 + Proto.contentIdLength * candidates.count)
+            writer.u32(UInt32(candidates.count))
+            for row in candidates {
+                if let contentId = row.contentId {
+                    writer.raw(contentId.raw)
+                }
+            }
+            onLog?("查询对端：\(candidates.count) 项")
+            reportProgress(phaseText: "查询对端已有内容…")
+            session?.send(.query, body: writer.data)
+        } catch {
+            finish(.failed("准备 QUERY 失败：\(error)"))
+        }
+    }
+
+    private func handleQueryResult(body: Data) {
+        guard phase == .querying else {
+            protocolFailure("收到意外的 QUERY_RESULT")
+            return
+        }
+        do {
+            var reader = ByteReader(body)
+            let count = Int(try reader.u32())
+            guard count == pendingQuery.count else {
+                throw ProtoError.protocolViolation("QUERY_RESULT 数量 \(count) 与请求 \(pendingQuery.count) 不一致")
+            }
+            let bits = try reader.bytes((count + 7) / 8)
+            for (index, row) in pendingQuery.enumerated() {
+                let byteIndex = bits.startIndex + index / 8
+                let bit = (bits[byteIndex] >> UInt8(index % 8)) & 1
+                let state: OutgoingState = bit == 1 ? .present : .needUpload
+                try store.setState(assetId: row.assetId, state: state)
+            }
+            pendingQuery = []
+            phase = .idle
+            uploadNext()
+        } catch {
+            protocolFailure("QUERY_RESULT 解析失败：\(error)")
+        }
+    }
+
+    // MARK: 上传
+
+    private func uploadNext() {
+        guard running, phase == .idle else { return }
+        do {
+            guard let row = try store.nextNeedUpload() else {
+                pumpQuery()
+                return
+            }
+            try beginUpload(row)
+        } catch {
+            finish(.failed("准备上传失败：\(error)"))
+        }
+    }
+
+    private func beginUpload(_ row: OutgoingRecord) throws {
+        guard running, current == nil else { return }
+        guard let session = session else {
+            finish(.disconnected("连接已关闭"))
+            return
+        }
+        guard let contentId = row.contentId, let declaredSize = contentId.sizeInt64 else {
+            try? store.setState(assetId: row.assetId, state: .failed, failCount: row.failCount + 1)
+            onLog?("内容指纹缺失或长度非法，跳过 \(row.assetId)")
+            advance()
+            return
+        }
+        guard let metadata = library.metadata(forAssetId: row.assetId) else {
+            try? store.deleteOutgoing(assetId: row.assetId)
+            onLog?("本地资源已不存在，移出发送队列：\(row.assetId)")
+            advance()
+            return
+        }
+
+        let stagedURL: URL
+        if let path = row.stagedPath, !path.isEmpty {
+            stagedURL = URL(fileURLWithPath: path)
+        } else {
+            stagedURL = staging.url(forAssetId: row.assetId)
+        }
+
+        var restaged = false
+        if !FileManager.default.fileExists(atPath: stagedURL.path) {
+            onLog?("重新下载原图用于发送：\(metadata.filename)")
+            do {
+                _ = try library.stage(assetId: row.assetId, to: stagedURL, onProgress: nil)
+                restaged = true
+            } catch {
+                let fails = (try? store.bumpFailCount(assetId: row.assetId)) ?? (row.failCount + 1)
+                try? store.setState(
+                    assetId: row.assetId,
+                    state: fails >= 3 ? .failed : .needUpload,
+                    failCount: fails
+                )
+                onLog?("读取原图失败，稍后再试（\(metadata.filename)）：\(error)")
+                advance()
+                return
+            }
+        }
+
+        let attributes = try? FileManager.default.attributesOfItem(atPath: stagedURL.path)
+        let fileSize = (attributes?[.size] as? NSNumber)?.int64Value ?? declaredSize
+        if restaged || fileSize != declaredSize {
+            // 暂存文件是重新下载的，可能已被编辑：重算指纹，变了就重新进入查询队列。
+            let recomputed = try ContentFingerprint.computeFile(at: stagedURL)
+            if recomputed != contentId {
+                try store.setContentId(
+                    assetId: row.assetId,
+                    contentId: recomputed,
+                    stagedPath: stagedURL.path,
+                    state: .needUpload
+                )
+                try store.updateOutgoingSize(assetId: row.assetId, size: recomputed.sizeInt64 ?? fileSize)
+                onLog?("内容已变化，重新加入查询队列：\(metadata.filename)")
+                advance()
+                return
+            }
+        }
+
+        let context = UploadContext(
+            record: row,
+            contentId: contentId,
+            stagedURL: stagedURL,
+            filename: metadata.filename,
+            mimeType: metadata.mimeType,
+            capturedMs: metadata.capturedMs,
+            declaredSize: declaredSize
+        )
+        current = context
+        phase = .awaitingResume
+        staging.protect(stagedURL)
+        try store.setState(assetId: row.assetId, state: .uploading)
+
+        let writer = ByteWriter(capacity: 160)
+        writer.raw(contentId.raw)
+        writer.u64(UInt64(declaredSize))
+        try writer.string(metadata.mimeType)
+        // 协议要求传原始文件名；接收端落盘时再按 MIME 补扩展名。
+        try writer.string(metadata.filename)
+        writer.i64(metadata.capturedMs)
+        try writer.string(localName)
+
+        reportProgress(phaseText: "发送 \(metadata.filename)")
+        armWatchdog(seconds: 60, reason: "等待 PUT_RESUME 超时")
+        session.send(.putBegin, body: writer.data)
+    }
+
+    private func handlePutResume(body: Data) {
+        guard phase == .awaitingResume, let context = current else {
+            protocolFailure("收到意外的 PUT_RESUME")
+            return
+        }
+        do {
+            var reader = ByteReader(body)
+            let rawOffset = try reader.u64()
+            guard rawOffset <= UInt64(context.declaredSize) else {
+                protocolFailure("PUT_RESUME 偏移超出文件长度")
+                return
+            }
+            let offset = Int64(rawOffset)
+            context.nextOffset = offset
+            context.inflight = 0
+            context.endSent = false
+
+            let handle: FileHandle
+            do {
+                handle = try FileHandle(forReadingFrom: context.stagedURL)
+                try handle.seek(toOffset: rawOffset)
+            } catch {
+                failCurrentFile(message: "无法读取暂存文件：\(error.localizedDescription)")
+                return
+            }
+            context.handle = handle
+            phase = .streaming
+            onLog?("从偏移 \(offset) 发送 \(context.filename)")
+            if offset == context.declaredSize {
+                sendPutEnd()
+            } else {
+                pumpData()
+            }
+        } catch {
+            protocolFailure("PUT_RESUME 解析失败：\(error)")
+        }
+    }
+
+    private func pumpData() {
+        guard running, phase == .streaming, let context = current else { return }
+        guard let handle = context.handle else {
+            failCurrentFile(message: "文件句柄缺失")
+            return
+        }
+
+        while context.inflight < 4 && context.nextOffset < context.declaredSize {
+            let remaining = context.declaredSize - context.nextOffset
+            let chunkLength = Int(min(Int64(Proto.dataChunkSize), remaining))
+            if chunkLength <= 0 { break }
+
+            let chunk: Data
+            do {
+                chunk = try handle.read(upToCount: chunkLength) ?? Data()
+            } catch {
+                failCurrentFile(message: "读取暂存文件失败：\(error.localizedDescription)")
+                return
+            }
+            if chunk.isEmpty {
+                failCurrentFile(message: "暂存文件提前结束")
+                return
+            }
+
+            let sequence = UInt64(context.nextOffset)
+            context.nextOffset += Int64(chunk.count)
+            context.inflight += 1
+
+            let writer = ByteWriter(capacity: 12 + chunk.count)
+            writer.u64(sequence)
+            writer.u32(UInt32(chunk.count))
+            writer.raw(chunk)
+
+            armWatchdog(seconds: Proto.dataStallTimeout, reason: "DATA 发送停顿超时")
+            session?.send(.data, body: writer.data, completion: { [weak self] error in
+                guard let self = self else { return }
+                self.queue.async {
+                    guard self.current === context else { return }
+                    context.inflight -= 1
+                    if let error = error {
+                        self.protocolFailure("发送 DATA 失败：\(error.localizedDescription)")
+                        return
+                    }
+                    if context.nextOffset >= context.declaredSize && context.inflight == 0 {
+                        self.sendPutEnd()
+                    } else {
+                        self.pumpData()
+                    }
+                }
+            })
+        }
+    }
+
+    private func sendPutEnd() {
+        guard phase == .streaming, let context = current, !context.endSent else { return }
+        context.endSent = true
+        phase = .awaitingAck
+        try? context.handle?.close()
+        context.handle = nil
+        cancelWatchdog()
+
+        let writer = ByteWriter(capacity: Proto.contentIdLength)
+        writer.raw(context.contentId.raw)
+        armWatchdog(seconds: 300, reason: "等待接收端校验超时")
+        reportProgress(phaseText: "等待接收端校验…")
+        session?.send(.putEnd, body: writer.data)
+    }
+
+    private func handlePutAck(body: Data) {
+        guard let context = current else {
+            protocolFailure("收到意外的 PUT_ACK")
+            return
+        }
+        // 幂等路径下接收端会在 PUT_BEGIN 之后直接回 PUT_ACK（此时还没进 streaming）。
+        guard phase == .awaitingResume || phase == .awaitingAck else {
+            protocolFailure("PUT_ACK 出现在非法阶段")
+            return
+        }
+        var reader = ByteReader(body)
+        var remotePath = ""
+        if let ok = try? reader.u8(), ok != 1 {
+            onLog?("PUT_ACK 的 ok 字段不是 1")
+        }
+        if let path = try? reader.string() {
+            remotePath = path
+        }
+        completeCurrentFile(context, remotePath: remotePath)
+    }
+
+    private func completeCurrentFile(_ context: UploadContext, remotePath: String) {
+        cancelWatchdog()
+        do {
+            try store.setState(assetId: context.record.assetId, state: .done, failCount: 0)
+            try store.setStagedPath(assetId: context.record.assetId, path: nil)
+        } catch {
+            onLog?("写入发送状态失败：\(error)")
+        }
+        closeContext(context)
+        try? FileManager.default.removeItem(at: context.stagedURL)
+        current = nil
+        phase = .idle
+        onLog?("已发送 \(context.filename)\(remotePath.isEmpty ? "" : " → \(remotePath)")")
+        reportProgress(phaseText: "已完成 \(context.filename)")
+        uploadNext()
+    }
+
+    private func handlePutFail(body: Data) {
+        guard let context = current else { return }
+        var reader = ByteReader(body)
+        let rawCode = (try? reader.u16()) ?? FailCode.protocolError.rawValue
+        let message = (try? reader.string()) ?? ""
+        let code = FailCode(rawValue: rawCode) ?? .protocolError
+        cancelWatchdog()
+
+        switch code {
+        case .versionUnsupported:
+            finish(.unsupportedVersion)
+
+        case .authFailed:
+            finish(.authFailed)
+
+        case .permissionDenied:
+            finish(.permissionDenied)
+
+        case .noSpace:
+            finish(.pausedNoSpace)
+
+        case .contentMismatch:
+            let fails = (try? store.bumpFailCount(assetId: context.record.assetId)) ?? 1
+            if fails > 2 {
+                markFailed(context)
+                onLog?("内容指纹连续 \(fails) 次不匹配，已跳过：\(context.filename)")
+                advance()
+            } else {
+                scheduleRetry(context, delay: 1.0, reason: "内容指纹不匹配（第 \(fails) 次）")
+            }
+
+        case .ioError:
+            let fails = (try? store.bumpFailCount(assetId: context.record.assetId)) ?? 1
+            if fails > 3 {
+                markFailed(context)
+                onLog?("接收端 IO 错误重试 \(fails) 次仍失败，已跳过：\(context.filename)")
+                advance()
+            } else {
+                let delay = min(pow(2.0, Double(fails)), 30.0)
+                scheduleRetry(context, delay: delay, reason: "接收端 IO 错误")
+            }
+
+        case .busy:
+            scheduleRetry(context, delay: 5.0, reason: "接收端忙")
+
+        case .protocolError:
+            protocolFailure("接收端报告协议错误：\(message)")
+        }
+    }
+
+    // MARK: 失败处理
+
+    private func scheduleRetry(_ context: UploadContext, delay: TimeInterval, reason: String) {
+        onLog?("\(reason)，\(Int(delay)) 秒后重试 \(context.filename)")
+        closeContext(context)
+        current = nil
+        phase = .idle
+        let assetId = context.record.assetId
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self, self.running else { return }
+            self.retryUpload(assetId: assetId)
+        }
+    }
+
+    private func retryUpload(assetId: String) {
+        guard running, current == nil else { return }
+        phase = .idle
+        do {
+            guard let row = try store.outgoingRecord(assetId: assetId) else {
+                advance()
+                return
+            }
+            try store.setState(assetId: assetId, state: .needUpload)
+            try beginUpload(row)
+        } catch {
+            finish(.failed("重试失败：\(error)"))
+        }
+    }
+
+    private func markFailed(_ context: UploadContext) {
+        cancelWatchdog()
+        try? store.setState(assetId: context.record.assetId, state: .failed)
+        try? store.setStagedPath(assetId: context.record.assetId, path: nil)
+        closeContext(context)
+        try? FileManager.default.removeItem(at: context.stagedURL)
+        current = nil
+        phase = .idle
+    }
+
+    private func failCurrentFile(message: String) {
+        guard let context = current else { return }
+        onLog?("本地读取失败（\(context.filename)）：\(message)")
+        markFailed(context)
+        advance()
+    }
+
+    private func protocolFailure(_ message: String) {
+        onLog?(message)
+        finish(.disconnected(message))
+    }
+
+    private func advance() {
+        queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self = self, self.running else { return }
+            self.uploadNext()
+        }
+    }
+
+    private func finish(_ outcome: Outcome) {
+        running = false
+        statsTimer?.cancel()
+        statsTimer = nil
+        cancelWatchdog()
+        if let context = current {
+            closeContext(context)
+            current = nil
+        }
+        phase = .done
+        onOutcome?(outcome)
+    }
+
+    private func finishCompleted() {
+        guard running, phase != .finishing else { return }
+        phase = .finishing
+        cancelWatchdog()
+        session?.send(.bye, body: Data())
+        onLog?("本轮同步完成，发送 BYE")
+        reportProgress(phaseText: "已完成")
+        queue.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self = self else { return }
+            self.finish(.completed)
+        }
+    }
+
+    // MARK: 统计与进度
+
+    private func startStatsTimer() {
+        statsTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
+        timer.setEventHandler { [weak self] in
+            self?.sendStats()
+        }
+        timer.resume()
+        statsTimer = timer
+    }
+
+    private func sendStats() {
+        guard running, phase != .finishing else { return }
+        guard let stats = try? store.stats() else { return }
+        let writer = ByteWriter(capacity: 128)
+        writer.u32(UInt32(max(0, min(stats.doneFiles, Int(UInt32.max)))))
+        writer.u32(UInt32(max(0, min(stats.totalFiles, Int(UInt32.max)))))
+        writer.u64(UInt64(max(0, stats.doneBytes)))
+        writer.u64(UInt64(max(0, stats.totalBytes)))
+        let name = current?.filename ?? ""
+        do {
+            try writer.string(name)
+        } catch {
+            try? writer.string("")
+        }
+        session?.send(.stats, body: writer.data)
+        reportProgress(phaseText: current == nil ? "等待下一批…" : "发送中")
+    }
+
+    private func reportProgress(phaseText: String) {
+        guard let stats = try? store.stats() else { return }
+        var currentName: String?
+        var sent: Int64 = 0
+        var total: Int64 = 0
+        if let context = current {
+            currentName = context.filename
+            sent = context.nextOffset
+            total = context.declaredSize
+        }
+        let progress = SyncProgress(
+            peerName: peerName,
+            phase: phaseText,
+            doneFiles: stats.doneFiles,
+            totalFiles: stats.totalFiles,
+            doneBytes: stats.doneBytes,
+            totalBytes: stats.totalBytes,
+            currentFilename: currentName,
+            currentBytesSent: sent,
+            currentBytesTotal: total
+        )
+        onProgress?(progress)
+    }
+
+    // MARK: 看门狗
+
+    private func armWatchdog(seconds: TimeInterval, reason: String) {
+        cancelWatchdog()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.running else { return }
+            self.protocolFailure(reason)
+        }
+        watchdog = item
+        queue.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    private func cancelWatchdog() {
+        watchdog?.cancel()
+        watchdog = nil
+    }
+
+    private func closeContext(_ context: UploadContext) {
+        try? context.handle?.close()
+        context.handle = nil
+        staging.unprotect(context.stagedURL)
+    }
+}
