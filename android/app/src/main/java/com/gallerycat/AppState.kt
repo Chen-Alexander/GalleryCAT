@@ -62,6 +62,10 @@ object AppState {
     private var baselineJob: Job? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    /** 仅测试用：发送端只发 Pictures/GalleryCATTest 下的图，避免动用户真实相册。 */
+    @Volatile
+    var debugTestOnly: Boolean = false
+
     @Synchronized
     fun init(context: Context) {
         if (::appContext.isInitialized) return
@@ -93,11 +97,21 @@ object AppState {
     }
 
     fun log(msg: String) {
+        android.util.Log.i("GalleryCat", msg)
         val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         val line = "[$ts] $msg"
         val cur = logs.value
         val next = if (cur.size >= 300) cur.drop(1) + line else cur + line
         logs.value = next
+    }
+
+    /** 供 adb 测试读取当前状态。 */
+    fun logStatus() {
+        log(
+            "STATUS indexed=${indexedCount.value} baseline=${baselineCompleted.value} " +
+                "receiving=${receiving.value} syncing=${syncing.value} " +
+                "peers=${peers.value.size} progress=${progress.value?.let { "${it.doneFiles}/${it.totalFiles}" } ?: "-"}"
+        )
     }
 
     fun regeneratePin(): String {
@@ -167,7 +181,7 @@ object AppState {
             progress.value = SendProgress("准备中", 0, 0, 0, 0, "", 0, 0)
             try {
                 log("开始同步到 ${peer.name} (${peer.host}:${peer.port})")
-                val source = MediaStoreSource(appContext)
+                val source = MediaStoreSource(appContext, testOnly = debugTestOnly)
                 val listener = object : ProgressListener {
                     override fun onProgress(p: SendProgress) {
                         progress.value = p

@@ -16,7 +16,8 @@ import java.io.IOException
  */
 class MediaStoreSource(
     private val context: Context,
-    private val includeVault: Boolean = false
+    private val includeVault: Boolean = false,
+    private val testOnly: Boolean = false
 ) : MediaSource {
 
     private val resolver = context.contentResolver
@@ -49,6 +50,8 @@ class MediaStoreSource(
                     while (c.moveToNext()) {
                         val rel = c.getString(relIdx) ?: ""
                         if (!includeVault && rel.startsWith("Pictures/GalleryCAT/")) continue
+                        // 仅测试模式：只发注入的测试图，避免动用户真实相册
+                        if (testOnly && !rel.startsWith("Pictures/GalleryCATTest")) continue
                         val size = c.getLong(sizeIdx)
                         if (size <= 0) continue
                         val id = c.getLong(idIdx)

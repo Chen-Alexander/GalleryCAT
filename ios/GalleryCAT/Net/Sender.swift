@@ -250,15 +250,17 @@ final class IndexPipeline {
         publishProgress(currentName: nil, downloading: false, fraction: 0)
     }
 
-    /// 基线索引完成 = 本进程完成过一次全库扫描，且所有资产都已算出指纹。
+    /// 基线索引完成 = 本进程完成过一次全库扫描，且**待索引队列已清空**。
+    /// 注意不能用 `totalFiles == indexedFiles`：iCloud 下载失败的条目会永久留在库里，
+    /// 且新照片持续到达时 total 会一直增长，那个条件可能永远不成立，导致接收模式被永久锁死。
     private func checkBaselineCompletion() {
         guard !baselineReported, hasCompletedScan() else { return }
-        guard let stats = try? store.stats() else { return }
-        if stats.totalFiles == stats.indexedFiles {
-            baselineReported = true
-            onLog?("基线索引完成（\(stats.indexedFiles) 项）")
-            onBaselineCompleted?(Date().timeIntervalSince1970)
-        }
+        let pending = (try? store.unindexedCount()) ?? 1
+        guard pending == 0 else { return }
+        baselineReported = true
+        let indexed = (try? store.stats())?.indexedFiles ?? 0
+        onLog?("基线索引完成（已索引 \(indexed) 项，待索引 0）")
+        onBaselineCompleted?(Date().timeIntervalSince1970)
     }
 
     private func scanLibrary() throws {

@@ -231,7 +231,7 @@ struct ContentView: View {
             if model.peers.isEmpty {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("正在搜索同一 Wi-Fi 下的 GalleryCAT…")
+                    Text("正在搜索同一局域网下的 GalleryCAT…")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Spacer(minLength: 0)
@@ -244,7 +244,7 @@ struct ContentView: View {
                 }
             }
 
-            Text("提示：两台设备需要连接同一个 Wi-Fi，并都允许“本地网络”权限。发起同步的一方输入对方显示的 PIN。")
+            Text("提示：两台设备不仅要连“同一个 Wi-Fi”，还必须在**同一网段**（例如都在 192.168.1.x）。一些路由器会把 2.4G 与 5G 分到不同网段，或者开启了 AP 隔离，此时互相发现不到；都允许“本地网络”权限后再试。发起同步的一方输入对方显示的 PIN。")
                 .font(.caption2)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

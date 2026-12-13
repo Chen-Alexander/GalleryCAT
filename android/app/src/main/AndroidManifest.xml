@@ -42,6 +42,11 @@
             android:name=".service.VaultService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- 仅 Debug 构建会响应（BuildConfig.DEBUG 判断），供 adb 自动化测试 -->
+        <receiver
+            android:name=".debug.DebugReceiver"
+            android:exported="true" />
     </application>
 
 </manifest>

@@ -19,6 +19,12 @@ import java.io.File
  */
 class DbHelper(context: Context) : SQLiteOpenHelper(context, "gcat.db", null, 4) {
 
+    init {
+        // 基线索引时每秒要写十几条记录，默认的 rollback journal 每次都 fsync，实测只有 ~13 条/秒。
+        // WAL 把随机写变成顺序追加，明显降低写放大。
+        setWriteAheadLoggingEnabled(true)
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """CREATE TABLE IF NOT EXISTS content(

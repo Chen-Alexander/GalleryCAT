@@ -207,6 +207,10 @@ final class Library {
 
     /// 用 PHAssetCreationRequest 把 .part 文件写成相册资源，保留原始文件名、类型与拍摄时间。
     /// - Returns: 新建 PHAsset 的 localIdentifier（可能为空字符串）。
+    ///
+    /// 注意：接收端手里的文件是 `<id>.part`（没有扩展名）。Photos 在 addResource 时会参考
+    /// 文件扩展名，因此这里先做一个**带正确扩展名的硬链接**（跨卷时退化为复制），
+    /// 交给 Photos 的是 `import_xxx.jpg` 这种正常文件，避免真机上被拒。
     func saveToPhotoLibrary(fileURL: URL, filename: String, mimeType: String, capturedMs: Int64) throws -> String {
         let addStatus = PHPhotoLibrary.authorizationStatus(for: .addOnly)
         if addStatus == .denied || addStatus == .restricted {
@@ -220,13 +224,31 @@ final class Library {
             creationOptions.uniformTypeIdentifier = identifier
         }
 
+        let fileManager = FileManager.default
+        let ext = Proto.fileExtension(forMime: mimeType)
+        let stagedURL = fileURL.deletingLastPathComponent()
+            .appendingPathComponent("import_\(UUID().uuidString).\(ext)")
+        try? fileManager.removeItem(at: stagedURL)
+        do {
+            try fileManager.linkItem(at: fileURL, to: stagedURL)
+        } catch {
+            do {
+                try fileManager.copyItem(at: fileURL, to: stagedURL)
+            } catch {
+                throw LibraryError.saveFailed("无法准备待入库文件：\(error.localizedDescription)")
+            }
+        }
+        defer {
+            try? fileManager.removeItem(at: stagedURL)
+        }
+
         var createdIdentifier: String?
         var saveError: String?
         let semaphore = DispatchSemaphore(value: 0)
 
         PHPhotoLibrary.shared().performChanges({
             let request = PHAssetCreationRequest.forAsset()
-            request.addResource(with: isVideo ? .video : .photo, fileURL: fileURL, options: creationOptions)
+            request.addResource(with: isVideo ? .video : .photo, fileURL: stagedURL, options: creationOptions)
             if capturedMs > 0 {
                 request.creationDate = Date(timeIntervalSince1970: Double(capturedMs) / 1000.0)
             }
