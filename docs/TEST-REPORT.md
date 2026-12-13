@@ -93,7 +93,25 @@ adb shell am broadcast -n com.gallerycat/.debug.DebugReceiver --es cmd status
 
 Release 构建中该通道不生效（`BuildConfig.DEBUG` 判断）。
 
-## 5. 未覆盖
+## 5. 同网段复测（mDNS 自动发现）
+
+把两台设备接到同一个 Wi-Fi 后复测：
+
+| 项 | 结果 |
+|---|---|
+| 网络 | RedMi `192.168.50.177/24`、Vivo `192.168.50.101/24`，互 ping 通 |
+| 广播 | RedMi 日志 `已广播: gcat-bdecf5` |
+| 发现 | Vivo 设备列表出现 `24069RA21C 192.168.50.177:47321`（真实 IP，非隧道） |
+| 同步 | 通过发现的设备发起：RedMi 收到 1 个文件 |
+| 二次同步 | 0 新增，仓库仍 1 个文件 |
+
+说明：`NsdManager` 的 `resolveService` 在部分机型上会串行受限，实现里已用队列串行化；本次一次解析成功。
+
+**本轮新发现的 UI 缺陷（已修）**：配对码在 Vivo（1080px 宽）上因 `letterSpacing=0.25` + 34sp 换行成两行，看起来像 7 位数。已改为 `maxLines=1` + `autoSizeTextType=uniform`（20–34sp），复测单行显示。
+
+**观察（未解决）**：Vivo 上应用的功能正常（接收模式、同步、端口监听都工作），但 `logcat` 里读不到该应用的日志（同一台机器 `log -t DIAG` 正常）。不影响功能，但会削弱真机排障能力，后续可考虑把关键日志同时写入应用内文件。
+
+## 6. 未覆盖
 
 - mDNS 自动发现（两台设备不同网段，无法验证；需要同一 Wi-Fi 才能测）。
 - Vivo 作为接收端时被系统清理后的自愈。

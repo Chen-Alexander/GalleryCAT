@@ -32,6 +32,17 @@ class DebugReceiver : BroadcastReceiver() {
         Log.i(TAG, "cmd=$cmd")
         when (cmd) {
             "status" -> AppState.logStatus()
+            "peers" -> AppState.logPeers()
+            "sync_first" -> {
+                val pin = intent.getStringExtra("pin") ?: return
+                val peer = AppState.peers.value.firstOrNull()
+                if (peer == null) {
+                    AppState.log("PEER none，未发现设备")
+                } else {
+                    AppState.log("使用已发现设备: ${peer.name} ${peer.host}:${peer.port}")
+                    AppState.sync(peer, pin)
+                }
+            }
             "baseline" -> AppState.startBaseline()
             "receive_on" -> AppState.startReceiving()
             "receive_off" -> AppState.stopReceiving()

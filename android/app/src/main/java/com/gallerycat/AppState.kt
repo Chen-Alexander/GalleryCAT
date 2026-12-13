@@ -114,6 +114,16 @@ object AppState {
         )
     }
 
+    /** 供 adb 测试读取已发现的对端。 */
+    fun logPeers() {
+        val list = peers.value
+        if (list.isEmpty()) {
+            log("PEER none")
+            return
+        }
+        for (p in list) log("PEER ${p.name} ${p.host}:${p.port}")
+    }
+
     fun regeneratePin(): String {
         val p = randomPin()
         prefs.edit().putString("pin", p).apply()
