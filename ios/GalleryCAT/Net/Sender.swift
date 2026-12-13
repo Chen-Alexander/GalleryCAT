@@ -271,14 +271,19 @@ final class IndexPipeline {
         let assets = library.fetchAllMetadata()
         var seeds: [AssetSeed] = []
         seeds.reserveCapacity(assets.count)
+        var pairedVideoSeeds = 0
         for asset in assets {
+            // Live Photo 会产出两条：主图（role=1）与配对视频（role=2，合成主键）。
+            if Library.decodeAssetKey(asset.assetId).isPairedVideo {
+                pairedVideoSeeds += 1
+            }
             seeds.append(AssetSeed(assetId: asset.assetId, size: asset.size, mtime: asset.mtimeSeconds))
         }
         try store.upsertAssets(seeds)
         lock.lock()
         scanCount += 1
         lock.unlock()
-        onLog?("媒体列表已刷新：共 \(seeds.count) 项")
+        onLog?("媒体列表已刷新：共 \(seeds.count) 项" + (pairedVideoSeeds > 0 ? "（含 \(pairedVideoSeeds) 个 Live Photo 配对视频）" : ""))
         publishProgress(currentName: nil, downloading: false, fraction: 0)
     }
 
@@ -327,10 +332,14 @@ final class IndexPipeline {
             let actualSize = contentId.sizeInt64 ?? record.size
             try store.setContentId(assetId: record.assetId, contentId: contentId, stagedPath: stagedURL.path, state: .hashed)
             try store.updateOutgoingSize(assetId: record.assetId, size: actualSize)
+            // content 表的 media_id 必须是真实 PHAsset 的 localIdentifier：
+            // 配对视频用的是合成主键（<id>#pairedVideo），不能直接落库，否则 QUERY 的
+            // “本机是否仍持有”检查永远找不到这个资产，会把内容索引误删、导致重复接收。
+            let assetKey = Library.decodeAssetKey(record.assetId)
             try store.insertContent(
                 id: contentId,
                 size: actualSize,
-                mediaId: record.assetId,
+                mediaId: assetKey.localIdentifier,
                 path: nil,
                 captured: metadata?.capturedMs ?? 0,
                 origin: "local"
@@ -684,7 +693,7 @@ final class Sender {
         staging.protect(stagedURL)
         try store.setState(assetId: row.assetId, state: .uploading)
 
-        let writer = ByteWriter(capacity: 160)
+        let writer = ByteWriter(capacity: 224)
         writer.raw(contentId.raw)
         writer.u64(UInt64(declaredSize))
         try writer.string(metadata.mimeType)
@@ -692,6 +701,9 @@ final class Sender {
         try writer.string(metadata.filename)
         writer.i64(metadata.capturedMs)
         try writer.string(localName)
+        // §7.1 v1.1 可选尾部：普通文件写 role=0 + 空串，Live Photo 的两条共享同一个组标识。
+        // 老接收端读完 devName 就停，尾部按帧长丢弃，不会报错。
+        Proto.appendPairTrailer(writer, role: metadata.pairRole, group: metadata.pairGroup)
 
         reportProgress(phaseText: "发送 \(metadata.filename)")
         armWatchdog(seconds: 60, reason: "等待 PUT_RESUME 超时")

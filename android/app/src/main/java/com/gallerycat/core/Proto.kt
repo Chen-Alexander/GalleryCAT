@@ -50,6 +50,11 @@ object Proto {
     const val E_PERM = 6
     const val E_BUSY = 7
     const val E_PROTO = 8
+
+    // 配对资源（v1.1 追加字段，见 PROTOCOL §7.1）
+    const val PAIR_NONE = 0
+    const val PAIR_MAIN = 1
+    const val PAIR_COMPANION = 2
 }
 
 class ProtocolException(message: String) : RuntimeException(message)

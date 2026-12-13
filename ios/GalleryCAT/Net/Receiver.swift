@@ -24,6 +24,10 @@ final class Receiver: SessionDelegate {
     private let library: Library
     private let queue = DispatchQueue(label: "com.gallerycat.receiver")
     private let partsDirectory: URL
+    private let pairsDirectory: URL
+
+    /// 配对资源只到了一条时，超过这个时间就把它按普通文件入库，避免永远悬空。
+    private static let livePairExpiryMs: Int64 = 10 * 60 * 1000
 
     private var session: Session?
     private var localId = Data()
@@ -43,6 +47,8 @@ final class Receiver: SessionDelegate {
         let deviceName: String
         let capturedMs: Int64
         let partURL: URL
+        let pairRole: PairRole
+        let pairGroup: String
         var handle: FileHandle?
         var offset: Int64
         let startedAt: Int64
@@ -57,7 +63,9 @@ final class Receiver: SessionDelegate {
             capturedMs: Int64,
             partURL: URL,
             handle: FileHandle,
-            offset: Int64
+            offset: Int64,
+            pairRole: PairRole,
+            pairGroup: String
         ) {
             self.contentId = contentId
             self.declaredSize = declaredSize
@@ -68,6 +76,8 @@ final class Receiver: SessionDelegate {
             self.partURL = partURL
             self.handle = handle
             self.offset = offset
+            self.pairRole = pairRole
+            self.pairGroup = pairGroup
             self.startedAt = Proto.nowMs()
             self.lastJournalUpdate = 0
         }
@@ -78,7 +88,13 @@ final class Receiver: SessionDelegate {
         self.library = library
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         self.partsDirectory = support.appendingPathComponent(Proto.partsDirectoryName, isDirectory: true)
+        self.pairsDirectory = support.appendingPathComponent(Proto.pairsDirectoryName, isDirectory: true)
         try? FileManager.default.createDirectory(at: self.partsDirectory, withIntermediateDirectories: true, attributes: nil)
+        try? FileManager.default.createDirectory(at: self.pairsDirectory, withIntermediateDirectories: true, attributes: nil)
+        // App 启动时先兜底清理上次遗留的配对暂存（只到一条且已超过 10 分钟）。
+        queue.async { [weak self] in
+            self?.expireStaleLivePairs()
+        }
     }
 
     // MARK: - 生命周期
@@ -150,6 +166,8 @@ final class Receiver: SessionDelegate {
             self.peerName = peerName
             self.onSessionState?("已连接 \(peerName)，等待数据")
             self.onLog?("已与 \(peerName) 建立加密会话（接收端）")
+            // 新会话开始时顺手清一次悬空的配对暂存，避免上次中断留下永久占位。
+            self.expireStaleLivePairs()
         }
     }
 
@@ -286,6 +304,8 @@ final class Receiver: SessionDelegate {
         let filename = try reader.string()
         let capturedMs = try reader.i64()
         let deviceName = try reader.string()
+        // §7.1 v1.1 可选尾部：老发送端没有这两个字段，读不到就按普通文件处理。
+        let pair = Proto.readPairTrailer(&reader)
 
         // 上一条未完成的传输：保留 .part，只关闭句柄。
         closeActive(keepFile: true)
@@ -350,9 +370,14 @@ final class Receiver: SessionDelegate {
             capturedMs: capturedMs,
             partURL: partURL,
             handle: handle,
-            offset: offset
+            offset: offset,
+            pairRole: pair.role,
+            pairGroup: pair.group
         )
         active = transfer
+        if pair.role.isPaired {
+            onLog?("收到配对资源：\(pair.role == PairRole.companion ? "视频" : "照片")，组 \(pair.group)")
+        }
 
         let now = Proto.nowMs()
         try store.upsertJournal(JournalRecord(
@@ -506,7 +531,16 @@ final class Receiver: SessionDelegate {
             return
         }
 
-        // §7.3 步骤 4：落盘到系统相册。
+        // §7.3 步骤 4：落盘。配对资源（role=1/2）先暂存、齐了再合成 Live Photo。
+        if transfer.pairRole != PairRole.none {
+            finishPairedTransfer(transfer, partURL: partURL, actualSize: actualSize)
+            return
+        }
+        commitSingleFile(transfer, partURL: partURL, actualSize: actualSize)
+    }
+
+    /// role=0 的普通文件：直接写入系统相册并登记 content。
+    private func commitSingleFile(_ transfer: ActiveTransfer, partURL: URL, actualSize: Int64) {
         let filename = Proto.ensuringExtension(transfer.filename, mime: transfer.mimeType)
         let mediaId: String
         do {
@@ -555,22 +589,405 @@ final class Receiver: SessionDelegate {
         onReceiveProgress?(nil)
 
         // 收到的照片也进入本机发送索引；对端显然已有该内容，标记 present 避免回传。
-        if !mediaId.isEmpty, let metadata = library.metadata(forAssetId: mediaId) {
-            if (try? store.outgoingRecord(assetId: mediaId)) == nil {
-                try? store.upsertAssets([AssetSeed(assetId: mediaId, size: metadata.size, mtime: metadata.mtimeSeconds)])
-                try? store.setContentId(
-                    assetId: mediaId,
-                    contentId: transfer.contentId,
-                    stagedPath: nil,
-                    state: .present
-                )
-                try? store.updateOutgoingSize(assetId: mediaId, size: actualSize)
-            }
+        if !mediaId.isEmpty {
+            registerReceivedContent(assetId: mediaId, contentId: transfer.contentId, size: actualSize)
         }
 
         onReceivedFile?(filename, actualSize)
         onLog?("已保存 \(filename)（\(actualSize) 字节）到系统相册")
         sendPutAck()
+    }
+
+    /// 收到的内容标记为「本机已持有」，避免下一轮同步又发回给对端。
+    private func registerReceivedContent(assetId: String, contentId: ContentId, size: Int64) {
+        guard let metadata = library.metadata(forAssetId: assetId) else {
+            onLog?("无法读取刚入库资源的元数据，暂不写入发送索引：\(assetId)")
+            return
+        }
+        if (try? store.outgoingRecord(assetId: assetId)) != nil { return }
+        do {
+            try store.upsertAssets([AssetSeed(assetId: assetId, size: metadata.size, mtime: metadata.mtimeSeconds)])
+            try store.setContentId(assetId: assetId, contentId: contentId, stagedPath: nil, state: .present)
+            try store.updateOutgoingSize(assetId: assetId, size: size)
+        } catch {
+            onLog?("写入发送索引失败（内容已入库）：\(error)")
+        }
+    }
+
+    // MARK: - 配对资源（Live Photo）
+
+    /// role=1/2 的提交：先落到配对暂存目录并记入 live_pairs，两条齐了再合成 Live Photo。
+    /// 任何一步失败都退化为「按普通文件入库」，绝不丢文件、也不阻断后续传输。
+    private func finishPairedTransfer(_ transfer: ActiveTransfer, partURL: URL, actualSize: Int64) {
+        guard !transfer.pairGroup.isEmpty else {
+            // readPairTrailer 已经拦过，这里再保一层。
+            commitSingleFile(transfer, partURL: partURL, actualSize: actualSize)
+            return
+        }
+
+        guard let stagedURL = stagePairFile(
+            partURL: partURL,
+            groupId: transfer.pairGroup,
+            role: transfer.pairRole,
+            filename: transfer.filename,
+            mimeType: transfer.mimeType
+        ) else {
+            onLog?("配对资源暂存失败，改为按普通文件入库：\(transfer.filename)")
+            commitSingleFile(transfer, partURL: partURL, actualSize: actualSize)
+            return
+        }
+
+        guard let record = recordPairComponent(groupId: transfer.pairGroup, role: transfer.pairRole, url: stagedURL) else {
+            onLog?("配对暂存记录失败，改为按普通文件入库：\(transfer.filename)")
+            commitSingleFile(transfer, partURL: stagedURL, actualSize: actualSize)
+            return
+        }
+
+        try? store.deleteJournal(id: transfer.contentId)
+        onReceiveProgress?(nil)
+
+        // 每次收到配对资源都顺手清理一次超时未完成的记录（跳过当前组，让迟到的另一条仍能合成）。
+        expireStaleLivePairs(excludingGroupId: transfer.pairGroup)
+
+        guard let stillPath = record.stillPath, let videoPath = record.videoPath else {
+            onLog?("已暂存配对资源（\(transfer.pairRole == PairRole.companion ? "视频" : "照片")），等待同组另一条")
+            sendPutAck()
+            return
+        }
+
+        let fileManager = FileManager.default
+        let stillExists = fileManager.fileExists(atPath: stillPath)
+        let videoExists = fileManager.fileExists(atPath: videoPath)
+        guard stillExists && videoExists else {
+            // 另一条的文件已经不在：只保留仍然存在的那一条，等超时兜底。
+            try? store.updateLivePairPaths(
+                groupId: record.groupId,
+                stillPath: stillExists ? stillPath : nil,
+                videoPath: videoExists ? videoPath : nil
+            )
+            onLog?("配对资源缺少另一条文件，已保留实际存在的那一条")
+            sendPutAck()
+            return
+        }
+
+        if composeLivePhoto(groupId: record.groupId, stillPath: stillPath, videoPath: videoPath, capturedMs: transfer.capturedMs) {
+            sendPutAck()
+            return
+        }
+
+        onLog?("Live Photo 合成失败，改为照片与视频分别入库")
+        if savePairSeparately(groupId: record.groupId, stillPath: stillPath, videoPath: videoPath, capturedMs: transfer.capturedMs) {
+            sendPutAck()
+            return
+        }
+        // 两条文件都还在，等下次触发（新配对资源到达 / 重启 / 超时清扫）再试。
+        sendPutFail(code: .ioError, message: "配对资源已收到但入库失败，稍后重试")
+    }
+
+    /// 把校验通过的 `.part` 移进配对暂存目录。
+    /// 目录布局：`GalleryCAT/Pairs/<sha256(group)>/still|video/<原始文件名>`，
+    /// 最后一层直接用原始文件名，合成时才能把它原样写进 Photos。
+    private func stagePairFile(partURL: URL, groupId: String, role: PairRole, filename: String, mimeType: String) -> URL? {
+        let fileManager = FileManager.default
+        let directory = pairStagingDirectory(groupId: groupId, role: role)
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: nil)
+        } catch {
+            onLog?("创建配对暂存目录失败：\(error)")
+            return nil
+        }
+        // 同一角色只保留最新一份，避免重传在同一目录里堆积文件。
+        if let existing = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for url in existing {
+                try? fileManager.removeItem(at: url)
+            }
+        }
+
+        var name = Proto.sanitizeFileName(filename)
+        var ext = Proto.fileExtension(forMime: mimeType)
+        if ext == "bin" {
+            ext = role == PairRole.companion ? "mov" : "jpg"
+        }
+        let currentExt = (name as NSString).pathExtension
+        if currentExt.isEmpty {
+            name += "." + ext
+        } else if currentExt.lowercased() == "bin" {
+            name = (name as NSString).deletingPathExtension + "." + ext
+        }
+
+        let destination = directory.appendingPathComponent(name)
+        do {
+            try fileManager.moveItem(at: partURL, to: destination)
+        } catch {
+            do {
+                try fileManager.copyItem(at: partURL, to: destination)
+                try? fileManager.removeItem(at: partURL)
+            } catch {
+                onLog?("配对资源暂存失败：\(error)")
+                return nil
+            }
+        }
+        return destination
+    }
+
+    private func pairStagingDirectory(groupId: String, role: PairRole) -> URL {
+        let groupHash = CryptoBox.sha256Hex(groupId)
+        let roleName = role == PairRole.companion ? "video" : "still"
+        return pairsDirectory
+            .appendingPathComponent(groupHash, isDirectory: true)
+            .appendingPathComponent(roleName, isDirectory: true)
+    }
+
+    private func recordPairComponent(groupId: String, role: PairRole, url: URL) -> LivePairRecord? {
+        do {
+            return try store.recordLivePairComponent(groupId: groupId, isVideo: role == PairRole.companion, path: url.path)
+        } catch {
+            onLog?("记录配对暂存状态失败：\(error)")
+            return nil
+        }
+    }
+
+    /// 合成 Live Photo，并把照片与视频两个内容指纹都索引到同一个 localIdentifier。
+    /// - Returns: true 表示已成功入库（暂存文件与 live_pairs 行都已清理）。
+    @discardableResult
+    private func composeLivePhoto(groupId: String, stillPath: String, videoPath: String, capturedMs: Int64) -> Bool {
+        let stillURL = URL(fileURLWithPath: stillPath)
+        let videoURL = URL(fileURLWithPath: videoPath)
+        let origin = peerIdHex.isEmpty ? "received" : peerIdHex
+
+        // 崩溃恢复：上一次可能已经合成并写好了 content，只是没来得及清理暂存。
+        // 这种情况直接清暂存，绝不重复创建第二个 Live Photo。
+        let stillId = contentId(forFileAt: stillURL)
+        let videoId = contentId(forFileAt: videoURL)
+        if let stillId = stillId, let videoId = videoId,
+           let stillRecord = try? store.contentRecord(id: stillId),
+           let videoRecord = try? store.contentRecord(id: videoId),
+           isContentAvailable(stillRecord), isContentAvailable(videoRecord) {
+            onLog?("配对内容已完整持有，跳过重复合成")
+            cleanupLivePair(groupId: groupId, stillPath: stillPath, videoPath: videoPath)
+            return true
+        }
+
+        let mediaId: String
+        do {
+            mediaId = try library.saveLivePhoto(stillURL: stillURL, videoURL: videoURL, capturedMs: capturedMs)
+        } catch {
+            onLog?("合成 Live Photo 失败：\(error)")
+            return false
+        }
+
+        let indexedMediaId: String? = mediaId.isEmpty ? nil : mediaId
+        if indexedMediaId == nil {
+            onLog?("Live Photo 已写入相册但拿不到 localIdentifier：内容指纹无法关联到相册资源")
+        }
+        let stillSize = fileLength(at: stillURL)
+        let videoSize = fileLength(at: videoURL)
+        insertPairedContent(id: stillId, fileURL: stillURL, mediaId: indexedMediaId, capturedMs: capturedMs, origin: origin)
+        insertPairedContent(id: videoId, fileURL: videoURL, mediaId: indexedMediaId, capturedMs: capturedMs, origin: origin)
+
+        if let mediaId = indexedMediaId, let stillId = stillId {
+            registerReceivedContent(assetId: mediaId, contentId: stillId, size: stillSize)
+        }
+        if let mediaId = indexedMediaId, let videoId = videoId {
+            // 配对视频用合成主键进入发送索引，与 scanLibrary 的枚举结果一致，不会再次发回给对端。
+            registerReceivedContent(
+                assetId: Library.pairedVideoAssetId(for: mediaId),
+                contentId: videoId,
+                size: videoSize
+            )
+        }
+
+        onReceivedFile?(stillURL.lastPathComponent, stillSize)
+        onReceivedFile?(videoURL.lastPathComponent, videoSize)
+        onLog?("已合成 Live Photo（照片 + 配对视频），两个内容指纹都指向同一个相册资源")
+        cleanupLivePair(groupId: groupId, stillPath: stillPath, videoPath: videoPath)
+        return true
+    }
+
+    private func insertPairedContent(id: ContentId?, fileURL: URL, mediaId: String?, capturedMs: Int64, origin: String) {
+        guard let id = id else {
+            onLog?("配对资源指纹重算失败，本次不写 content 索引：\(fileURL.lastPathComponent)")
+            return
+        }
+        let size = id.sizeInt64 ?? fileLength(at: fileURL)
+        do {
+            let inserted = try store.insertContent(
+                id: id,
+                size: size,
+                mediaId: mediaId,
+                path: nil,
+                captured: capturedMs,
+                origin: origin
+            )
+            if !inserted, let mediaId = mediaId {
+                // 旧记录可能指向已被用户删除的资源：改指向刚合成的这个 Live Photo。
+                try store.updateContentMediaId(id: id, mediaId: mediaId, path: nil)
+            }
+        } catch {
+            onLog?("写入配对内容的 content 索引失败：\(error)")
+        }
+    }
+
+    /// 合成失败时的兜底：照片与视频分别按普通资源入库（两个文件都不丢）。
+    /// - Returns: true 表示两个文件都成功入库。
+    @discardableResult
+    private func savePairSeparately(groupId: String, stillPath: String, videoPath: String, capturedMs: Int64) -> Bool {
+        let stillURL = URL(fileURLWithPath: stillPath)
+        let videoURL = URL(fileURLWithPath: videoPath)
+        let stillSaved = saveOrphanPairFile(
+            fileURL: stillURL,
+            mimeType: Library.mimeType(filename: stillURL.lastPathComponent, fallback: "image/jpeg"),
+            capturedMs: capturedMs
+        )
+        let videoSaved = saveOrphanPairFile(
+            fileURL: videoURL,
+            mimeType: Library.mimeType(filename: videoURL.lastPathComponent, fallback: "video/quicktime"),
+            capturedMs: capturedMs
+        )
+
+        if stillSaved && videoSaved {
+            try? store.deleteLivePair(groupId: groupId)
+            removePairGroupDirectory(groupId: groupId)
+            onLog?("配对资源已分别作为照片与视频入库（合成失败兜底）")
+            return true
+        }
+
+        // 只清掉已成功入库的那一列，失败的文件留着等下次重试。
+        try? store.updateLivePairPaths(
+            groupId: groupId,
+            stillPath: stillSaved ? nil : stillPath,
+            videoPath: videoSaved ? nil : videoPath
+        )
+        if stillSaved {
+            try? FileManager.default.removeItem(at: stillURL)
+        }
+        if videoSaved {
+            try? FileManager.default.removeItem(at: videoURL)
+        }
+        onLog?("配对资源兜底入库只成功了一部分（照片 \(stillSaved ? "成功" : "失败")，视频 \(videoSaved ? "成功" : "失败")）")
+        return false
+    }
+
+    private func saveOrphanPairFile(fileURL: URL, mimeType: String, capturedMs: Int64) -> Bool {
+        let filename = Proto.ensuringExtension(fileURL.lastPathComponent, mime: mimeType)
+        let size = fileLength(at: fileURL)
+        do {
+            let mediaId = try library.saveToPhotoLibrary(
+                fileURL: fileURL,
+                filename: filename,
+                mimeType: mimeType,
+                capturedMs: capturedMs
+            )
+            if let contentId = contentId(forFileAt: fileURL) {
+                let origin = peerIdHex.isEmpty ? "received" : peerIdHex
+                do {
+                    let inserted = try store.insertContent(
+                        id: contentId,
+                        size: contentId.sizeInt64 ?? size,
+                        mediaId: mediaId.isEmpty ? nil : mediaId,
+                        path: nil,
+                        captured: capturedMs,
+                        origin: origin
+                    )
+                    if !inserted, !mediaId.isEmpty {
+                        try store.updateContentMediaId(id: contentId, mediaId: mediaId, path: nil)
+                    }
+                } catch {
+                    onLog?("写入兜底内容的 content 索引失败：\(error)")
+                }
+                if !mediaId.isEmpty {
+                    registerReceivedContent(assetId: mediaId, contentId: contentId, size: contentId.sizeInt64 ?? size)
+                }
+            }
+            onReceivedFile?(filename, size)
+            onLog?("已按普通文件入库：\(filename)")
+            return true
+        } catch {
+            onLog?("兜底入库失败（\(filename)）：\(error)")
+            return false
+        }
+    }
+
+    private func contentId(forFileAt url: URL) -> ContentId? {
+        do {
+            return try ContentFingerprint.computeFile(at: url)
+        } catch {
+            onLog?("重算配对资源指纹失败（\(url.lastPathComponent)）：\(error)")
+            return nil
+        }
+    }
+
+    private func cleanupLivePair(groupId: String, stillPath: String?, videoPath: String?) {
+        let fileManager = FileManager.default
+        if let stillPath = stillPath {
+            try? fileManager.removeItem(atPath: stillPath)
+        }
+        if let videoPath = videoPath {
+            try? fileManager.removeItem(atPath: videoPath)
+        }
+        try? store.deleteLivePair(groupId: groupId)
+        removePairGroupDirectory(groupId: groupId)
+    }
+
+    private func removePairGroupDirectory(groupId: String) {
+        let directory = pairsDirectory.appendingPathComponent(CryptoBox.sha256Hex(groupId), isDirectory: true)
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    /// 清理超过 10 分钟仍未完成的配对记录：
+    /// - 只到一条 → 把已到的按普通文件入库并清行，避免永远悬空；
+    /// - 两条都在 → 说明之前合成失败过，这里再试一次（先合成，不行再分别入库）；
+    /// - 文件都不在了 → 直接清掉悬空记录。
+    /// - Parameter excludingGroupId: 正在处理的组，不参与本次清扫（让迟到的另一条仍能合成）。
+    private func expireStaleLivePairs(excludingGroupId: String? = nil) {
+        let cutoff = Proto.nowMs() - Receiver.livePairExpiryMs
+        let rows: [LivePairRecord]
+        do {
+            rows = try store.livePairRecords(createdAtBefore: cutoff)
+        } catch {
+            onLog?("读取配对暂存记录失败：\(error)")
+            return
+        }
+        if rows.isEmpty { return }
+
+        let fileManager = FileManager.default
+        for row in rows {
+            if let excluding = excludingGroupId, row.groupId == excluding { continue }
+            let stillExists = row.stillPath.map { fileManager.fileExists(atPath: $0) } ?? false
+            let videoExists = row.videoPath.map { fileManager.fileExists(atPath: $0) } ?? false
+
+            if stillExists && videoExists, let stillPath = row.stillPath, let videoPath = row.videoPath {
+                onLog?("重试超过 10 分钟仍未完成的 Live Photo 合成")
+                if composeLivePhoto(groupId: row.groupId, stillPath: stillPath, videoPath: videoPath, capturedMs: 0) {
+                    continue
+                }
+                _ = savePairSeparately(groupId: row.groupId, stillPath: stillPath, videoPath: videoPath, capturedMs: 0)
+                continue
+            }
+
+            if !stillExists && !videoExists {
+                try? store.deleteLivePair(groupId: row.groupId)
+                removePairGroupDirectory(groupId: row.groupId)
+                continue
+            }
+
+            let singlePath: String
+            if stillExists {
+                singlePath = row.stillPath ?? ""
+            } else {
+                singlePath = row.videoPath ?? ""
+            }
+            let singleURL = URL(fileURLWithPath: singlePath)
+            let mime = stillExists
+                ? Library.mimeType(filename: singleURL.lastPathComponent, fallback: "image/jpeg")
+                : Library.mimeType(filename: singleURL.lastPathComponent, fallback: "video/quicktime")
+            onLog?("配对资源超过 10 分钟只有一条，按普通文件入库：\(singleURL.lastPathComponent)")
+            if saveOrphanPairFile(fileURL: singleURL, mimeType: mime, capturedMs: 0) {
+                try? fileManager.removeItem(at: singleURL)
+                try? store.deleteLivePair(groupId: row.groupId)
+                removePairGroupDirectory(groupId: row.groupId)
+            }
+        }
     }
 
     // MARK: - 辅助

@@ -56,6 +56,15 @@ struct JournalRecord {
     let updatedAt: Int64
 }
 
+/// 配对资源（Live Photo 的照片 / 配对视频）的暂存记录。
+/// 两条都到齐后合成一个 Live Photo；只到一条且超过 10 分钟，就把已到的那条按普通文件入库。
+struct LivePairRecord {
+    let groupId: String
+    let stillPath: String?
+    let videoPath: String?
+    let createdAt: Int64
+}
+
 struct OutgoingStats {
     let totalFiles: Int
     let doneFiles: Int
@@ -264,6 +273,12 @@ final class Store {
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT
+        );
+        CREATE TABLE IF NOT EXISTS live_pairs (
+            group_id    TEXT PRIMARY KEY,
+            still_path  TEXT,
+            video_path  TEXT,
+            created_at  INTEGER
         );
         """)
     }
@@ -727,6 +742,98 @@ final class Store {
         }
     }
 
+    // MARK: live_pairs（配对资源暂存）
+
+    /// 记录配对资源已到达的一侧。
+    /// 同组已有行时只更新对应列并保留 `created_at`；返回写入后的完整行，方便调用方判断是否两条齐了。
+    @discardableResult
+    func recordLivePairComponent(groupId: String, isVideo: Bool, path: String) throws -> LivePairRecord {
+        return try withDatabase { database in
+            let insert = try database.prepare("""
+            INSERT INTO live_pairs(group_id, still_path, video_path, created_at)
+            VALUES(?, ?, ?, ?)
+            ON CONFLICT(group_id) DO UPDATE SET
+                still_path = CASE WHEN excluded.still_path IS NOT NULL
+                                  THEN excluded.still_path ELSE live_pairs.still_path END,
+                video_path = CASE WHEN excluded.video_path IS NOT NULL
+                                  THEN excluded.video_path ELSE live_pairs.video_path END
+            """)
+            insert.bindText(1, groupId)
+            if isVideo {
+                insert.bindNull(2)
+                insert.bindText(3, path)
+            } else {
+                insert.bindText(2, path)
+                insert.bindNull(3)
+            }
+            insert.bindInt64(4, Proto.nowMs())
+            try insert.step()
+
+            let select = try database.prepare("""
+            SELECT group_id, still_path, video_path, created_at FROM live_pairs WHERE group_id = ? LIMIT 1
+            """)
+            select.bindText(1, groupId)
+            guard try select.step(), let record = Store.livePairRecord(from: select) else {
+                throw StoreError.sqlite("配对记录写入后无法读回：\(groupId)")
+            }
+            return record
+        }
+    }
+
+    /// 创建时间早于 cutoff 的记录；用于"只到一个且超过 10 分钟"的兜底清扫。
+    func livePairRecords(createdAtBefore cutoff: Int64) throws -> [LivePairRecord] {
+        return try withDatabase { database in
+            let statement = try database.prepare("""
+            SELECT group_id, still_path, video_path, created_at
+            FROM live_pairs WHERE created_at > 0 AND created_at <= ?
+            ORDER BY created_at ASC
+            """)
+            statement.bindInt64(1, cutoff)
+            var records: [LivePairRecord] = []
+            while try statement.step() {
+                if let record = Store.livePairRecord(from: statement) {
+                    records.append(record)
+                }
+            }
+            return records
+        }
+    }
+
+    /// 显式覆盖两列；两者都为 nil 时删除该行。
+    func updateLivePairPaths(groupId: String, stillPath: String?, videoPath: String?) throws {
+        try withDatabase { database in
+            if stillPath == nil && videoPath == nil {
+                let delete = try database.prepare("DELETE FROM live_pairs WHERE group_id = ?")
+                delete.bindText(1, groupId)
+                try delete.step()
+                return
+            }
+            let statement = try database.prepare("""
+            UPDATE live_pairs SET still_path = ?, video_path = ? WHERE group_id = ?
+            """)
+            if let stillPath = stillPath {
+                statement.bindText(1, stillPath)
+            } else {
+                statement.bindNull(1)
+            }
+            if let videoPath = videoPath {
+                statement.bindText(2, videoPath)
+            } else {
+                statement.bindNull(2)
+            }
+            statement.bindText(3, groupId)
+            try statement.step()
+        }
+    }
+
+    func deleteLivePair(groupId: String) throws {
+        try withDatabase { database in
+            let statement = try database.prepare("DELETE FROM live_pairs WHERE group_id = ?")
+            statement.bindText(1, groupId)
+            try statement.step()
+        }
+    }
+
     // MARK: settings
 
     func getSetting(_ key: String) throws -> String? {
@@ -761,6 +868,18 @@ final class Store {
             mediaId: statement.columnText(2),
             path: statement.columnText(3),
             captured: statement.columnInt64(4)
+        )
+    }
+
+    private static func livePairRecord(from statement: SQLiteStatement) -> LivePairRecord? {
+        guard let groupId = statement.columnText(0) else { return nil }
+        let stillPath = statement.columnText(1)
+        let videoPath = statement.columnText(2)
+        return LivePairRecord(
+            groupId: groupId,
+            stillPath: (stillPath?.isEmpty ?? true) ? nil : stillPath,
+            videoPath: (videoPath?.isEmpty ?? true) ? nil : videoPath,
+            createdAt: statement.columnInt64(3)
         )
     }
 

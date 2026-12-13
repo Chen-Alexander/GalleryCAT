@@ -134,6 +134,14 @@ class GcatServer(
                         val name = r.str()
                         val captured = r.i64()
                         val device = r.str()
+                        // v1.1 可选尾部字段：老发送端没有，读不到就按普通文件处理
+                        val pairRole = if (r.remaining() >= 2) r.u16() else Proto.PAIR_NONE
+                        val pairGroup = if (r.remaining() >= 2) r.str() else ""
+                        if (pairRole != Proto.PAIR_NONE) {
+                            logger.log(
+                                "配对资源 role=$pairRole group=${pairGroup.take(64)}（Android 端按独立文件入库）"
+                            )
+                        }
 
                         if (ContentId.size(id) != size) {
                             session.send(

@@ -84,6 +84,34 @@ enum FailCode: UInt16 {
     }
 }
 
+// MARK: - 配对资源角色（PROTOCOL.md §7.1 尾部字段）
+
+/// `PUT_BEGIN` 尾部追加的配对角色（v1.1，可选字段）。
+/// 同一个 Live Photo 的照片与配对视频共享同一个 `pairGroup`，接收端据此把两条配对起来；
+/// 不认识这两个字段的老版本读到 `devName` 就停下，尾部字节按帧长丢弃。
+enum PairRole: UInt16 {
+    case none      = 0
+    case main      = 1
+    case companion = 2
+
+    /// 未知取值一律当普通文件，避免将来新增角色时老代码误判。
+    static func parse(_ raw: UInt16) -> PairRole {
+        return PairRole(rawValue: raw) ?? PairRole.none
+    }
+
+    var isPaired: Bool {
+        return self != PairRole.none
+    }
+}
+
+/// `PUT_BEGIN` 尾部的配对信息（role + group）。
+struct PutPairTrailer {
+    let role: PairRole
+    let group: String
+
+    static let none = PutPairTrailer(role: PairRole.none, group: "")
+}
+
 // MARK: - 解析错误
 
 enum ProtoError: Error, CustomStringConvertible {
@@ -147,6 +175,8 @@ enum Proto {
     /// `.part` 目录名（相对 Application Support）。
     static let partsDirectoryName: String = "GalleryCAT/Parts"
     static let stagingDirectoryName: String = "GalleryCAT/Staging"
+    /// 配对资源（Live Photo 的照片 / 配对视频）在合成前的暂存目录（相对 Application Support）。
+    static let pairsDirectoryName: String = "GalleryCAT/Pairs"
 
     static let partSuffix: String = ".part"
 
@@ -289,6 +319,58 @@ enum Proto {
         case 0x41...0x46: return UInt8(byte - 0x41 + 10)
         default: return nil
         }
+    }
+}
+
+// MARK: - PUT_BEGIN 配对尾部字段（PROTOCOL.md §7.1，v1.1 可选）
+
+extension Proto {
+    /// 追加 `PUT_BEGIN` 的配对尾部字段。
+    /// 发送端**总是**写（普通文件写 role=0 + 空串），让帧格式保持唯一；
+    /// 组标识为空或超长时降级为普通文件，绝不因为配对信息破坏帧本身。
+    static func appendPairTrailer(_ writer: ByteWriter, role: PairRole, group: String) {
+        var effectiveRole = role
+        let groupBytes = Data(group.utf8)
+        if effectiveRole == PairRole.none || group.isEmpty || groupBytes.count > Proto.maxStringBytes {
+            effectiveRole = PairRole.none
+        }
+        let payload = effectiveRole == PairRole.none ? Data() : groupBytes
+        writer.u16(effectiveRole.rawValue)
+        writer.u16(UInt16(payload.count))
+        writer.raw(payload)
+    }
+
+    /// 读取 `PUT_BEGIN` 的配对尾部字段。
+    /// 老发送端没有这个尾部（读完 devName 就到帧尾）→ 返回 `.none`，行为与旧版本完全一致；
+    /// 任何截断或非法取值都退化为普通文件，不抛错，保证双向兼容。
+    static func readPairTrailer(_ reader: inout ByteReader) -> PutPairTrailer {
+        // role(u16) + groupLen(u16) 最少 4 字节；不足说明是老发送端或帧被截断。
+        guard reader.remaining >= 4 else { return PutPairTrailer.none }
+        let rawRole: UInt16
+        let rawLength: UInt16
+        do {
+            rawRole = try reader.u16()
+            rawLength = try reader.u16()
+        } catch {
+            return PutPairTrailer.none
+        }
+        let role = PairRole.parse(rawRole)
+        guard role.isPaired else { return PutPairTrailer.none }
+        let length = Int(rawLength)
+        guard length > 0, length <= Proto.maxStringBytes, reader.remaining >= length else {
+            return PutPairTrailer.none
+        }
+        let group: String
+        do {
+            let bytes = try reader.bytes(length)
+            guard let text = String(data: bytes, encoding: .utf8), !text.isEmpty else {
+                return PutPairTrailer.none
+            }
+            group = text
+        } catch {
+            return PutPairTrailer.none
+        }
+        return PutPairTrailer(role: role, group: group)
     }
 }
 

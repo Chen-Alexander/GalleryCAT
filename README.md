@@ -137,10 +137,12 @@ ios/GalleryCAT/
 - iOS 端代码未经真机编译验证；`.part` 写相册已改为先硬链接成带正确扩展名的临时文件（见 `ios/README.md`）。
 - **基线索引约 13 项/秒**（7000 张约 9 分钟，3 万张约 40 分钟），已启用 WAL，批量事务待优化。
 - 两台设备必须**同一网段**才能互相发现；跨网段/AP 隔离时只能看到"正在搜索…"。
+- 动态照片：**iOS→iOS 会重建成真正的 Live Photo**（协议 v1.1 配对字段）；
+  iOS→安卓、安卓→iOS 会退化为「照片 + 独立视频/静图」，不丢数据但对方相册不认成动态照片。
+  安卓单文件动态照片（Motion Photo）因为字节不变，安卓之间原样保留。详见 [docs/MEDIA-COVERAGE.md](docs/MEDIA-COVERAGE.md)。
 
 ## 路线图
 
 - [ ] 近似重复检测（感知哈希，只出报告不自动删）
-- [ ] Live Photo 的 HEIC+MOV 配对完整性校验
 - [ ] 后台自动增量同步（Android WorkManager / iOS BGTask）
 - [ ] 传输限速与仅 Wi-Fi 开关
