@@ -258,7 +258,8 @@ final class Store {
             state TEXT NOT NULL,
             fail_count INTEGER NOT NULL DEFAULT 0,
             staged_path TEXT,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            needs_cloud INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_outgoing_state ON outgoing(state);
         CREATE TABLE IF NOT EXISTS transfer_journal (
@@ -281,6 +282,8 @@ final class Store {
             created_at  INTEGER
         );
         """)
+        // 旧库迁移：给 outgoing 补 needs_cloud 列（列已存在时 SQLite 会报错，忽略即可）。
+        try? database.execute("ALTER TABLE outgoing ADD COLUMN needs_cloud INTEGER NOT NULL DEFAULT 0")
     }
 
     // MARK: content
@@ -419,12 +422,13 @@ final class Store {
         }
     }
 
-    func unindexedRecords(limit: Int) throws -> [OutgoingRecord] {
+    /// 待索引且**尚未确认是否仅云端**的条目（needs_cloud = 0）：走纯本地读取，不下载。
+    func localPendingRecords(limit: Int) throws -> [OutgoingRecord] {
         return try withDatabase { database in
             let statement = try database.prepare("""
             SELECT asset_id, size, mtime, content_id, state, fail_count, staged_path
             FROM outgoing
-            WHERE content_id IS NULL AND state = 'pending'
+            WHERE content_id IS NULL AND state = 'pending' AND needs_cloud = 0
             ORDER BY mtime ASC, asset_id ASC
             LIMIT ?
             """)
@@ -436,6 +440,38 @@ final class Store {
                 }
             }
             return records
+        }
+    }
+
+    /// 已确认仅存在于 iCloud 的条目：本地全部处理完之后再下载并计算指纹。
+    func cloudPendingRecords(limit: Int) throws -> [OutgoingRecord] {
+        return try withDatabase { database in
+            let statement = try database.prepare("""
+            SELECT asset_id, size, mtime, content_id, state, fail_count, staged_path
+            FROM outgoing
+            WHERE content_id IS NULL AND state = 'pending' AND needs_cloud = 1
+            ORDER BY mtime ASC, asset_id ASC
+            LIMIT ?
+            """)
+            statement.bindInt64(1, Int64(limit))
+            var records: [OutgoingRecord] = []
+            while try statement.step() {
+                if let record = Store.outgoingRecord(from: statement) {
+                    records.append(record)
+                }
+            }
+            return records
+        }
+    }
+
+    func markNeedsCloud(assetId: String) throws {
+        try withDatabase { database in
+            let statement = try database.prepare("""
+            UPDATE outgoing SET needs_cloud = 1, updated_at = ? WHERE asset_id = ?
+            """)
+            statement.bindInt64(1, Proto.nowMs())
+            statement.bindText(2, assetId)
+            try statement.step()
         }
     }
 
@@ -539,7 +575,7 @@ final class Store {
             SELECT asset_id, size, mtime, content_id, state, fail_count, staged_path
             FROM outgoing
             WHERE content_id IS NOT NULL AND state IN ('hashed', 'need_upload')
-            ORDER BY updated_at ASC, asset_id ASC
+            ORDER BY needs_cloud ASC, updated_at ASC, asset_id ASC
             LIMIT ?
             """)
             statement.bindInt64(1, Int64(limit))

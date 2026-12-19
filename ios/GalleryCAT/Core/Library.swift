@@ -155,7 +155,8 @@ final class Library {
     /// 合成主键（`<id>#pairedVideo`）会解析成同一 PHAsset 的 `.pairedVideo` 资源。
     /// - Parameter onProgress: 0.0 ... 1.0 的下载进度（iCloud 资源才有意义）。
     /// - Returns: 实际字节数以文件系统为准的元数据。
-    func stage(assetId: String, to destination: URL, onProgress: ((Double) -> Void)? = nil) throws -> AssetMetadata {
+    /// - Parameter allowNetwork: false 时只读本机已有的原图；若该资源仅存在于 iCloud，会立即失败（不下载）。
+    func stage(assetId: String, to destination: URL, onProgress: ((Double) -> Void)? = nil, allowNetwork: Bool = true) throws -> AssetMetadata {
         let key = Library.decodeAssetKey(assetId)
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: [key.localIdentifier], options: nil)
         guard let asset = assets.firstObject else {
@@ -196,7 +197,7 @@ final class Library {
         }
 
         let options = PHAssetResourceRequestOptions()
-        options.isNetworkAccessAllowed = true
+        options.isNetworkAccessAllowed = allowNetwork
         if let onProgress = onProgress {
             options.progressHandler = { progress in
                 onProgress(progress)

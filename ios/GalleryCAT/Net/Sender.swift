@@ -316,9 +316,20 @@ final class IndexPipeline {
     }
 
     private func processBatch() throws -> Bool {
-        let records = try store.unindexedRecords(limit: 6)
-        if records.isEmpty { return false }
+        // 本机优先：先把本机已有的原图（不联网）索引完并交给发送端；
+        // 只有本地待处理队列清空后，才回头下载仅存在于 iCloud 的原图。
+        let localRecords = try store.localPendingRecords(limit: 6)
+        if !localRecords.isEmpty {
+            try processRecords(localRecords, allowNetwork: false)
+            return true
+        }
+        let cloudRecords = try store.cloudPendingRecords(limit: 6)
+        if cloudRecords.isEmpty { return false }
+        try processRecords(cloudRecords, allowNetwork: true)
+        return true
+    }
 
+    private func processRecords(_ records: [OutgoingRecord], allowNetwork: Bool) throws {
         // 关键优化：多个资产并行处理。
         // 之前是单线程串行——每张照片先等 iCloud 原图下载完，再算 CRC，再下一张；
         // 绝大部分时间其实卡在下载等待上。现在下载（网络等待）与指纹计算（CPU）可以重叠。
@@ -332,7 +343,7 @@ final class IndexPipeline {
             do {
                 _ = try library.stage(assetId: record.assetId, to: stagedURL, onProgress: { [weak self] fraction in
                     self?.reportDownload(filename: filename, fraction: fraction)
-                })
+                }, allowNetwork: allowNetwork)
             } catch {
                 box.set(index, .stageFailed(filename: filename, message: "\(error)"))
                 return
@@ -350,6 +361,12 @@ final class IndexPipeline {
             guard let outcome = box.get(index) else { continue }
             switch outcome {
             case .stageFailed(let filename, let message):
+                if !allowNetwork {
+                    // 纯本地读取失败 = 该资源只在 iCloud（或暂时读不到）：先打标记，
+                    // 等本机已有的全部处理完，再在联网阶段重新处理。
+                    try? store.markNeedsCloud(assetId: record.assetId)
+                    continue
+                }
                 let attempts = (attemptCounts[record.assetId] ?? 0) + 1
                 attemptCounts[record.assetId] = attempts
                 onLog?("读取原图失败（\(filename)）：\(message)")
@@ -578,7 +595,7 @@ final class Sender {
         do {
             let rows = try store.queryCandidates(limit: Proto.maxQueryCount)
             if rows.isEmpty {
-                if pipeline.hasPendingWork() && emptyPolls < 120 {
+                if pipeline.hasPendingWork() && emptyPolls < 1800 {
                     emptyPolls += 1
                     reportProgress(phaseText: "等待索引完成…")
                     queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
