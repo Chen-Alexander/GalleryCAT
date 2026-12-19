@@ -13,3 +13,4 @@ ios/*.xcodeproj/xcuserdata/
 **/*.iml
 .DS_Store
 *.hprof
+dist/

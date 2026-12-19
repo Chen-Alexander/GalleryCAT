@@ -64,6 +64,9 @@ brew install xcodegen && xcodegen generate
 
 在 Xcode 里选择你的开发者 Team 后运行到真机。若使用免费 Apple ID，签名 7 天到期需重签。
 
+> **没有 Mac？** 推送到 GitHub 后由 Actions 的 macOS 运行器自动编译出未签名 IPA，
+> 再在 Windows 上用 Sideloadly 签名安装。见 [docs/INSTALL-IOS-WINDOWS.md](docs/INSTALL-IOS-WINDOWS.md)。
+
 > `GalleryCAT.xcodeproj/project.pbxproj` 由 `tools/gen_xcodeproj.py` 生成（含结构自检），
 > `project.yml` 是 XcodeGen 的等价兜底。iOS 代码未在 macOS 上编译验证过，首次构建可能需要修个别类型错误。
 
