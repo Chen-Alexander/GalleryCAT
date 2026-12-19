@@ -480,7 +480,9 @@ final class Library {
             filename: filename,
             uniformTypeIdentifier: uti,
             mimeType: mime,
-            size: Int64(resource.fileSize),
+            // PHAssetResource 没有公开的 fileSize 属性（SDK 里不存在），这里先记 0；
+            // stage() 落盘后会用文件的实际字节数回填（内容指纹也按实际字节计算）。
+            size: 0,
             capturedMs: Int64((created.timeIntervalSince1970 * 1000.0).rounded()),
             mtimeSeconds: Int64(modified.timeIntervalSince1970),
             isVideo: asset.mediaType == .video || pairRole == PairRole.companion,
