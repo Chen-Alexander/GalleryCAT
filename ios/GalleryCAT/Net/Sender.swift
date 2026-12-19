@@ -148,6 +148,11 @@ final class IndexPipeline {
     private let stagingBudget: Int64 = 4 * 1024 * 1024 * 1024
     private var bytesSincePrune: Int64 = 0
     private var didInitialPrune = false
+    // 仅用于日志诊断：本机阶段每 25 批汇总一次成功/仅云端数量
+    private var localBatchesSinceLog = 0
+    private var localOkSinceLog = 0
+    private var localCloudSinceLog = 0
+    private var cloudPhaseAnnounced = false
 
     init(store: Store, library: Library, staging: Staging) {
         self.store = store
@@ -325,6 +330,10 @@ final class IndexPipeline {
         }
         let cloudRecords = try store.cloudPendingRecords(limit: 6)
         if cloudRecords.isEmpty { return false }
+        if !cloudPhaseAnnounced {
+            cloudPhaseAnnounced = true
+            onLog?("本机可读的照片已处理完毕，开始处理仅存于 iCloud 的原图")
+        }
         try processRecords(cloudRecords, allowNetwork: true)
         return true
     }
@@ -343,7 +352,7 @@ final class IndexPipeline {
             do {
                 _ = try library.stage(assetId: record.assetId, to: stagedURL, onProgress: { [weak self] fraction in
                     self?.reportDownload(filename: filename, fraction: fraction)
-                }, allowNetwork: allowNetwork)
+                }, allowNetwork: allowNetwork, timeout: allowNetwork ? 1800 : 15)
             } catch {
                 box.set(index, .stageFailed(filename: filename, message: "\(error)"))
                 return
@@ -356,6 +365,8 @@ final class IndexPipeline {
             }
         }
 
+        var okCount = 0
+        var localCloudCount = 0
         for index in 0..<records.count {
             let record = records[index]
             guard let outcome = box.get(index) else { continue }
@@ -364,6 +375,7 @@ final class IndexPipeline {
                 if !allowNetwork {
                     // 纯本地读取失败 = 该资源只在 iCloud（或暂时读不到）：先打标记，
                     // 等本机已有的全部处理完，再在联网阶段重新处理。
+                    localCloudCount += 1
                     try? store.markNeedsCloud(assetId: record.assetId)
                     continue
                 }
@@ -405,6 +417,18 @@ final class IndexPipeline {
                     staging.prune(maxBytes: stagingBudget)
                 }
                 publishProgress(currentName: filename, downloading: false, fraction: 1)
+                okCount += 1
+            }
+        }
+        if !allowNetwork {
+            localBatchesSinceLog += 1
+            localOkSinceLog += okCount
+            localCloudSinceLog += localCloudCount
+            if localBatchesSinceLog >= 25 {
+                onLog?("本机照片索引进度：最近 \(localBatchesSinceLog * 6) 项中成功 \(localOkSinceLog) 张，仅存于 iCloud \(localCloudSinceLog) 张")
+                localBatchesSinceLog = 0
+                localOkSinceLog = 0
+                localCloudSinceLog = 0
             }
         }
     }

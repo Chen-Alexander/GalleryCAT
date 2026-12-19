@@ -156,7 +156,8 @@ final class Library {
     /// - Parameter onProgress: 0.0 ... 1.0 的下载进度（iCloud 资源才有意义）。
     /// - Returns: 实际字节数以文件系统为准的元数据。
     /// - Parameter allowNetwork: false 时只读本机已有的原图；若该资源仅存在于 iCloud，会立即失败（不下载）。
-    func stage(assetId: String, to destination: URL, onProgress: ((Double) -> Void)? = nil, allowNetwork: Bool = true) throws -> AssetMetadata {
+    /// - Parameter timeout: 等待 requestData 完成的秒数；本地探测阶段用较短超时，避免个别资源卡死整批。
+    func stage(assetId: String, to destination: URL, onProgress: ((Double) -> Void)? = nil, allowNetwork: Bool = true, timeout: TimeInterval = 1800) throws -> AssetMetadata {
         let key = Library.decodeAssetKey(assetId)
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: [key.localIdentifier], options: nil)
         guard let asset = assets.firstObject else {
@@ -230,7 +231,7 @@ final class Library {
             }
         )
 
-        let waitResult = semaphore.wait(timeout: .now() + 1800)
+        let waitResult = semaphore.wait(timeout: .now() + timeout)
         if waitResult == .timedOut {
             PHAssetResourceManager.default().cancelDataRequest(requestId)
             try? handle.close()
