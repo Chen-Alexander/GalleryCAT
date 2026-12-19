@@ -496,7 +496,8 @@ final class AppModel: ObservableObject {
                 if self.receiveEnabled {
                     self.startListening()
                 }
-                self.discovery.startBrowsing()
+                // 回前台时重建浏览器：权限变化或系统 mDNS 守护进程波动后，旧 NWBrowser 可能已失效。
+                self.discovery.restartBrowsing()
                 self.engine?.configure(localId: self.deviceId, localName: self.localName)
                 self.engine?.resumeAfterForeground()
                 if self.photoAuthorization == .authorized || self.photoAuthorization == .limited {

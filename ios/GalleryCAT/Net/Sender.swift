@@ -93,6 +93,28 @@ final class Staging {
 
 // MARK: - 索引 / 指纹流水线
 
+/// 并发 worker 各自写一个槽位、由串行队列读取的线程安全结果盒。
+private final class IndexResultBox<T> {
+    private let lock = NSLock()
+    private var items: [T?]
+
+    init(count: Int) {
+        items = Array(repeating: nil, count: count)
+    }
+
+    func set(_ index: Int, _ value: T?) {
+        lock.lock()
+        items[index] = value
+        lock.unlock()
+    }
+
+    func get(_ index: Int) -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        return items[index]
+    }
+}
+
 final class IndexPipeline {
     struct Progress {
         let totalAssets: Int
@@ -287,69 +309,86 @@ final class IndexPipeline {
         publishProgress(currentName: nil, downloading: false, fraction: 0)
     }
 
+    private enum IndexOutcome {
+        case ok(filename: String, metadata: AssetMetadata?, stagedURL: URL, contentId: ContentId)
+        case stageFailed(filename: String, message: String)
+        case hashFailed(filename: String, message: String)
+    }
+
     private func processBatch() throws -> Bool {
         let records = try store.unindexedRecords(limit: 6)
         if records.isEmpty { return false }
 
-        for record in records {
-            if !isRunningFlag { return true }
+        // 关键优化：多个资产并行处理。
+        // 之前是单线程串行——每张照片先等 iCloud 原图下载完，再算 CRC，再下一张；
+        // 绝大部分时间其实卡在下载等待上。现在下载（网络等待）与指纹计算（CPU）可以重叠。
+        // 数据库写入仍然回到本串行队列按顺序完成（Store 自身也是串行队列）。
+        let box = IndexResultBox<IndexOutcome>(count: records.count)
+        DispatchQueue.concurrentPerform(iterations: records.count) { index in
+            let record = records[index]
             let metadata = library.metadata(forAssetId: record.assetId)
             let filename = metadata?.filename ?? record.assetId
             let stagedURL = staging.url(forAssetId: record.assetId)
-
-            publishProgress(currentName: filename, downloading: true, fraction: 0)
             do {
                 _ = try library.stage(assetId: record.assetId, to: stagedURL, onProgress: { [weak self] fraction in
                     self?.reportDownload(filename: filename, fraction: fraction)
                 })
             } catch {
-                let attempts = (attemptCounts[record.assetId] ?? 0) + 1
-                attemptCounts[record.assetId] = attempts
-                onLog?("读取原图失败（\(filename)）：\(error)")
-                if attempts >= 3 {
-                    attemptCounts.removeValue(forKey: record.assetId)
-                    try? store.setState(assetId: record.assetId, state: .failed, failCount: attempts)
-                }
-                continue
+                box.set(index, .stageFailed(filename: filename, message: "\(error)"))
+                return
             }
-            attemptCounts.removeValue(forKey: record.assetId)
-            publishProgress(currentName: filename, downloading: false, fraction: 1)
-
-            let contentId: ContentId
             do {
-                contentId = try ContentFingerprint.computeFile(at: stagedURL)
+                let contentId = try ContentFingerprint.computeFile(at: stagedURL)
+                box.set(index, .ok(filename: filename, metadata: metadata, stagedURL: stagedURL, contentId: contentId))
             } catch {
+                box.set(index, .hashFailed(filename: filename, message: "\(error)"))
+            }
+        }
+
+        for index in 0..<records.count {
+            let record = records[index]
+            guard let outcome = box.get(index) else { continue }
+            switch outcome {
+            case .stageFailed(let filename, let message):
                 let attempts = (attemptCounts[record.assetId] ?? 0) + 1
                 attemptCounts[record.assetId] = attempts
-                onLog?("计算指纹失败（\(filename)）：\(error)")
+                onLog?("读取原图失败（\(filename)）：\(message)")
                 if attempts >= 3 {
                     attemptCounts.removeValue(forKey: record.assetId)
                     try? store.setState(assetId: record.assetId, state: .failed, failCount: attempts)
                 }
-                continue
+            case .hashFailed(let filename, let message):
+                let attempts = (attemptCounts[record.assetId] ?? 0) + 1
+                attemptCounts[record.assetId] = attempts
+                onLog?("计算指纹失败（\(filename)）：\(message)")
+                if attempts >= 3 {
+                    attemptCounts.removeValue(forKey: record.assetId)
+                    try? store.setState(assetId: record.assetId, state: .failed, failCount: attempts)
+                }
+            case .ok(let filename, let metadata, let stagedURL, let contentId):
+                attemptCounts.removeValue(forKey: record.assetId)
+                let actualSize = contentId.sizeInt64 ?? record.size
+                try store.setContentId(assetId: record.assetId, contentId: contentId, stagedPath: stagedURL.path, state: .hashed)
+                try store.updateOutgoingSize(assetId: record.assetId, size: actualSize)
+                // content 表的 media_id 必须是真实 PHAsset 的 localIdentifier：
+                // 配对视频用的是合成主键（<id>#pairedVideo），不能直接落库，否则 QUERY 的
+                // “本机是否仍持有”检查永远找不到这个资产，会把内容索引误删、导致重复接收。
+                let assetKey = Library.decodeAssetKey(record.assetId)
+                try store.insertContent(
+                    id: contentId,
+                    size: actualSize,
+                    mediaId: assetKey.localIdentifier,
+                    path: nil,
+                    captured: metadata?.capturedMs ?? 0,
+                    origin: "local"
+                )
+                bytesSincePrune += actualSize
+                if bytesSincePrune >= 512 * 1024 * 1024 {
+                    bytesSincePrune = 0
+                    staging.prune(maxBytes: stagingBudget)
+                }
+                publishProgress(currentName: filename, downloading: false, fraction: 1)
             }
-
-            let actualSize = contentId.sizeInt64 ?? record.size
-            try store.setContentId(assetId: record.assetId, contentId: contentId, stagedPath: stagedURL.path, state: .hashed)
-            try store.updateOutgoingSize(assetId: record.assetId, size: actualSize)
-            // content 表的 media_id 必须是真实 PHAsset 的 localIdentifier：
-            // 配对视频用的是合成主键（<id>#pairedVideo），不能直接落库，否则 QUERY 的
-            // “本机是否仍持有”检查永远找不到这个资产，会把内容索引误删、导致重复接收。
-            let assetKey = Library.decodeAssetKey(record.assetId)
-            try store.insertContent(
-                id: contentId,
-                size: actualSize,
-                mediaId: assetKey.localIdentifier,
-                path: nil,
-                captured: metadata?.capturedMs ?? 0,
-                origin: "local"
-            )
-            bytesSincePrune += actualSize
-            if bytesSincePrune >= 512 * 1024 * 1024 {
-                bytesSincePrune = 0
-                staging.prune(maxBytes: stagingBudget)
-            }
-            publishProgress(currentName: filename, downloading: false, fraction: 1)
         }
         return true
     }

@@ -32,17 +32,33 @@ final class Discovery {
     private var localIdHex: String = ""
     private var localName: String = ""
     private var listening = false
+    private var browsing = false
+    private var browserRetry: DispatchWorkItem?
+    private var browserFailures = 0
 
     // MARK: - 对外接口
 
     func startBrowsing() {
         queue.async {
-            self.startBrowsingOnQueue()
+            self.browsing = true
+            self.startBrowsingOnQueue(replacing: false)
+        }
+    }
+
+    /// App 回到前台时调用：丢掉旧浏览器，重新开始（权限变化后旧实例可能已不可用）。
+    func restartBrowsing() {
+        queue.async {
+            self.browsing = true
+            self.browserFailures = 0
+            self.startBrowsingOnQueue(replacing: true)
         }
     }
 
     func stopBrowsing() {
         queue.async {
+            self.browsing = false
+            self.browserRetry?.cancel()
+            self.browserRetry = nil
             self.browser?.cancel()
             self.browser = nil
             self.peers.removeAll()
@@ -90,7 +106,10 @@ final class Discovery {
         tcpOptions.keepaliveIdle = 30
         tcpOptions.noDelay = true
         let parameters = NWParameters(tls: nil, tcp: tcpOptions)
-        parameters.includePeerToPeer = true
+        // 只走普通局域网（Wi-Fi / 有线）。不要把 AWDL 等点对点接口掺进来：
+        // 一方面 iPhone 与安卓本来就要在同一 Wi-Fi 下，另一方面 includePeerToPeer
+        // 会引入 AWDL 相关的超时/异常，是 -65569 这类 mDNS 失败的常见诱因。
+        parameters.includePeerToPeer = false
         return parameters
     }
 
@@ -160,15 +179,26 @@ final class Discovery {
 
     // MARK: - 浏览
 
-    private func startBrowsingOnQueue() {
-        guard browser == nil else { return }
+    private func startBrowsingOnQueue(replacing: Bool) {
+        guard browsing else { return }
+        if let existing = browser {
+            if !replacing { return }
+            existing.cancel()
+            browser = nil
+        }
+        browserRetry?.cancel()
+        browserRetry = nil
         let parameters = Discovery.makeParameters()
         let browser = NWBrowser(for: .bonjour(type: Proto.serviceType, domain: nil), using: parameters)
         browser.stateUpdateHandler = { [weak self] state in
             guard let self = self else { return }
             switch state {
+            case .ready:
+                self.browserFailures = 0
             case .failed(let error):
-                self.onLog?("设备发现失败：\(error.localizedDescription)")
+                // NWBrowser 进入 failed 后不可恢复，必须 cancel 后新建实例（Apple 文档明确要求）。
+                self.onLog?("设备发现失败：\(error.localizedDescription)，2 秒后自动重试")
+                self.scheduleBrowserRetry()
             case .waiting(let error):
                 self.onLog?("设备发现等待中：\(error.localizedDescription)")
             default:
@@ -181,6 +211,22 @@ final class Discovery {
         }
         browser.start(queue: queue)
         self.browser = browser
+    }
+
+    /// 浏览器失效后的自愈：短暂退避后新建一个 NWBrowser。
+    private func scheduleBrowserRetry() {
+        guard browsing else { return }
+        browserRetry?.cancel()
+        browserFailures += 1
+        let delay = min(10.0, 2.0 * Double(max(1, min(browserFailures, 5))))
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.browsing else { return }
+            self.browser?.cancel()
+            self.browser = nil
+            self.startBrowsingOnQueue(replacing: true)
+        }
+        browserRetry = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func applyBrowseResults(_ results: Set<NWBrowser.Result>) {
