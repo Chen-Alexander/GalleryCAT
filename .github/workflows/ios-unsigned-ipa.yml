@@ -1,0 +1,72 @@
+name: ios-unsigned-ipa
+
+# 没有 Mac 也能编译：在 GitHub 免费提供的 macOS 运行器上用 Xcode 命令行构建，
+# 产物是「未签名 IPA」。之后在 Windows 上用 Sideloadly / AltStore 用你的 Apple ID 签名安装。
+#
+# 触发方式：推送到 ios/** 自动触发，或在 Actions 页面手动 Run workflow。
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios-unsigned-ipa.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          sw_vers
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project ios/GalleryCAT.xcodeproj \
+            -target GalleryCAT \
+            -configuration Release \
+            -sdk iphoneos \
+            CONFIGURATION_BUILD_DIR="$GITHUB_WORKSPACE/ios-out" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            build 2>&1 | tee build.log | grep -E "error:|warning: .*deprecated|BUILD (SUCCEEDED|FAILED)|Compiling|CompileSwift" | tail -n 200
+
+      - name: Package unsigned IPA
+        if: success()
+        run: |
+          APP="$GITHUB_WORKSPACE/ios-out/GalleryCAT.app"
+          if [ ! -d "$APP" ]; then echo "GalleryCAT.app not found"; ls -R ios-out || true; exit 1; fi
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry GalleryCAT-unsigned.ipa Payload
+          ls -l GalleryCAT-unsigned.ipa
+          shasum -a 256 GalleryCAT-unsigned.ipa
+
+      - name: Upload IPA
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GalleryCAT-unsigned-ipa
+          path: GalleryCAT-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: build.log
