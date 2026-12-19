@@ -407,7 +407,6 @@ final class IndexPipeline {
                 publishProgress(currentName: filename, downloading: false, fraction: 1)
             }
         }
-        return true
     }
 
     private func publishProgress(currentName: String?, downloading: Bool, fraction: Double) {
