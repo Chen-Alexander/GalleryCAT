@@ -134,7 +134,7 @@ final class IndexPipeline {
     private let store: Store
     private let library: Library
     private let staging: Staging
-    private let queue = DispatchQueue(label: "com.gallerycat.pipeline", qos: .utility)
+    private let queue = DispatchQueue(label: "com.gallerycat.pipeline", qos: .userInitiated)
     private let lock = NSLock()
     private let progressLock = NSLock()
 
@@ -318,17 +318,19 @@ final class IndexPipeline {
         case ok(filename: String, metadata: AssetMetadata?, stagedURL: URL, contentId: ContentId)
         case stageFailed(filename: String, message: String)
         case hashFailed(filename: String, message: String)
+        /// 仅存在于 iCloud（由 PHAssetResource 本地可用标记直接判定，无需尝试读取）
+        case needsCloud
     }
 
     private func processBatch() throws -> Bool {
         // 本机优先：先把本机已有的原图（不联网）索引完并交给发送端；
         // 只有本地待处理队列清空后，才回头下载仅存在于 iCloud 的原图。
-        let localRecords = try store.localPendingRecords(limit: 6)
+        let localRecords = try store.localPendingRecords(limit: 8)
         if !localRecords.isEmpty {
             try processRecords(localRecords, allowNetwork: false)
             return true
         }
-        let cloudRecords = try store.cloudPendingRecords(limit: 6)
+        let cloudRecords = try store.cloudPendingRecords(limit: 8)
         if cloudRecords.isEmpty { return false }
         if !cloudPhaseAnnounced {
             cloudPhaseAnnounced = true
@@ -348,6 +350,12 @@ final class IndexPipeline {
             let record = records[index]
             let metadata = library.metadata(forAssetId: record.assetId)
             let filename = metadata?.filename ?? record.assetId
+            // 本地阶段：先看 PhotoKit 的本地可用标记，明确是"仅云端"的直接跳过，
+            // 不去碰网络、也不等待超时。
+            if !allowNetwork, Library.isLocallyAvailable(assetId: record.assetId) == false {
+                box.set(index, .needsCloud)
+                return
+            }
             let stagedURL = staging.url(forAssetId: record.assetId)
             do {
                 _ = try library.stage(assetId: record.assetId, to: stagedURL, onProgress: { [weak self] fraction in
@@ -371,6 +379,10 @@ final class IndexPipeline {
             let record = records[index]
             guard let outcome = box.get(index) else { continue }
             switch outcome {
+            case .needsCloud:
+                localCloudCount += 1
+                try? store.markNeedsCloud(assetId: record.assetId)
+                continue
             case .stageFailed(let filename, let message):
                 if !allowNetwork {
                     // 纯本地读取失败 = 该资源只在 iCloud（或暂时读不到）：先打标记，
@@ -425,7 +437,7 @@ final class IndexPipeline {
             localOkSinceLog += okCount
             localCloudSinceLog += localCloudCount
             if localBatchesSinceLog >= 25 {
-                onLog?("本机照片索引进度：最近 \(localBatchesSinceLog * 6) 项中成功 \(localOkSinceLog) 张，仅存于 iCloud \(localCloudSinceLog) 张")
+                onLog?("本机照片索引进度：最近 \(localBatchesSinceLog * 8) 项中成功 \(localOkSinceLog) 张，仅存于 iCloud \(localCloudSinceLog) 张")
                 localBatchesSinceLog = 0
                 localOkSinceLog = 0
                 localCloudSinceLog = 0

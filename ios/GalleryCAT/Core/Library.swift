@@ -510,6 +510,33 @@ final class Library {
         return asset.mediaType == .image && asset.mediaSubtypes.contains(.photoLive)
     }
 
+    /// 该媒体（含 Live Photo 配对视频）的原图是否已在本机。
+    /// 返回 nil 表示无法判断（调用方退回"带超时的本地探测"）。
+    ///
+    /// PhotoKit 没有公开的本地/iCloud 判定 API；这里读 PHAssetResource 的
+    /// 私有键（isLocallyAvailable / locallyAvailable），Sideloadly 分发可用。
+    /// 这比用 isNetworkAccessAllowed=false 去请求一次快得多——后者对云端资源
+    /// 不会立刻失败，而是迟迟不回调，会把整批卡住。
+    static func isLocallyAvailable(assetId: String) -> Bool? {
+        let key = Library.decodeAssetKey(assetId)
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: [key.localIdentifier], options: nil)
+        guard let asset = assets.firstObject else { return nil }
+        let resource: PHAssetResource?
+        if key.isPairedVideo {
+            resource = Library.pairedVideoResource(for: asset)
+        } else {
+            resource = Library.bestResource(for: asset)
+        }
+        guard let r = resource else { return nil }
+        for name in ["isLocallyAvailable", "locallyAvailable"] {
+            let sel = NSSelectorFromString(name)
+            if r.responds(to: sel), let number = r.value(forKey: name) as? NSNumber {
+                return number.boolValue
+            }
+        }
+        return nil
+    }
+
     private static func pairedVideoResource(for asset: PHAsset) -> PHAssetResource? {
         guard isLivePhotoAsset(asset) else { return nil }
         // 只用 iOS 16 就有的 `.pairedVideo`；不要引用更新系统才有的枚举值。
