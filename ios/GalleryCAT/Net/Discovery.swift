@@ -189,7 +189,9 @@ final class Discovery {
         browserRetry?.cancel()
         browserRetry = nil
         let parameters = Discovery.makeParameters()
-        let browser = NWBrowser(for: .bonjour(type: Proto.serviceType, domain: nil), using: parameters)
+        // 关键：必须用 .bonjourWithTXTRecord。用 .bonjour 浏览时 iOS 不会把 TXT 记录带回来
+        // （result.metadata 是 .none），我们依赖 TXT 里的 id/name 识别设备，于是全部被跳过。
+        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Proto.serviceType, domain: nil), using: parameters)
         browser.stateUpdateHandler = { [weak self] state in
             guard let self = self else { return }
             switch state {
