@@ -330,7 +330,7 @@ final class IndexPipeline {
             try processRecords(localRecords, allowNetwork: false)
             return true
         }
-        let cloudRecords = try store.cloudPendingRecords(limit: 8)
+        let cloudRecords = try store.cloudPendingRecords(limit: 16)
         if cloudRecords.isEmpty { return false }
         if !cloudPhaseAnnounced {
             cloudPhaseAnnounced = true
@@ -346,32 +346,42 @@ final class IndexPipeline {
         // 绝大部分时间其实卡在下载等待上。现在下载（网络等待）与指纹计算（CPU）可以重叠。
         // 数据库写入仍然回到本串行队列按顺序完成（Store 自身也是串行队列）。
         let box = IndexResultBox<IndexOutcome>(count: records.count)
-        DispatchQueue.concurrentPerform(iterations: records.count) { index in
-            let record = records[index]
-            let metadata = library.metadata(forAssetId: record.assetId)
-            let filename = metadata?.filename ?? record.assetId
-            // 本地阶段：先看 PhotoKit 的本地可用标记，明确是"仅云端"的直接跳过，
-            // 不去碰网络、也不等待超时。
-            if !allowNetwork, Library.isLocallyAvailable(assetId: record.assetId) == false {
-                box.set(index, .needsCloud)
-                return
-            }
-            let stagedURL = staging.url(forAssetId: record.assetId)
-            do {
-                _ = try library.stage(assetId: record.assetId, to: stagedURL, onProgress: { [weak self] fraction in
-                    self?.reportDownload(filename: filename, fraction: fraction)
-                }, allowNetwork: allowNetwork, timeout: allowNetwork ? 1800 : 15)
-            } catch {
-                box.set(index, .stageFailed(filename: filename, message: "\(error)"))
-                return
-            }
-            do {
-                let contentId = try ContentFingerprint.computeFile(at: stagedURL)
-                box.set(index, .ok(filename: filename, metadata: metadata, stagedURL: stagedURL, contentId: contentId))
-            } catch {
-                box.set(index, .hashFailed(filename: filename, message: "\(error)"))
+        // 注意：不能用 DispatchQueue.concurrentPerform —— 它的实际并行度会被压到 CPU 核数（约 6），
+        // 而云端阶段绝大部分时间在等 iCloud 网络响应。这里用显式并发队列 + DispatchGroup，
+        // 让更多下载请求同时在途（线程阻塞在信号量上时 libdispatch 会补线程）。
+        let group = DispatchGroup()
+        let workerQoS: DispatchQoS.QoSClass = allowNetwork ? .utility : .userInitiated
+        for index in 0..<records.count {
+            group.enter()
+            DispatchQueue.global(qos: workerQoS).async {
+                defer { group.leave() }
+                let record = records[index]
+                let metadata = self.library.metadata(forAssetId: record.assetId)
+                let filename = metadata?.filename ?? record.assetId
+                // 本地阶段：先看 PhotoKit 的本地可用标记，明确是"仅云端"的直接跳过，
+                // 不去碰网络、也不等待超时。
+                if !allowNetwork, Library.isLocallyAvailable(assetId: record.assetId) == false {
+                    box.set(index, .needsCloud)
+                    return
+                }
+                let stagedURL = self.staging.url(forAssetId: record.assetId)
+                do {
+                    _ = try self.library.stage(assetId: record.assetId, to: stagedURL, onProgress: { [weak self] fraction in
+                        self?.reportDownload(filename: filename, fraction: fraction)
+                    }, allowNetwork: allowNetwork, timeout: allowNetwork ? 1800 : 15)
+                } catch {
+                    box.set(index, .stageFailed(filename: filename, message: "\(error)"))
+                    return
+                }
+                do {
+                    let contentId = try ContentFingerprint.computeFile(at: stagedURL)
+                    box.set(index, .ok(filename: filename, metadata: metadata, stagedURL: stagedURL, contentId: contentId))
+                } catch {
+                    box.set(index, .hashFailed(filename: filename, message: "\(error)"))
+                }
             }
         }
+        group.wait()
 
         var okCount = 0
         var localCloudCount = 0
