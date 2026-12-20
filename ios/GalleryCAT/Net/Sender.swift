@@ -686,7 +686,7 @@ final class Sender {
                     if let failure = failure {
                         self.onLog?(failure)
                     }
-                    if ready, self.running {
+                    if ready, self.running, self.current?.record.assetId != id {
                         self.prefetched.insert(id)
                         self.staging.protect(url)
                     } else {
@@ -694,6 +694,8 @@ final class Sender {
                         if ready { try? FileManager.default.removeItem(at: url) }
                     }
                     self.schedulePrefetch()
+                    // 如果发送在等这条预取，立即继续
+                    if self.phase == .idle, self.current == nil { self.uploadNext() }
                 }
             }
         }
@@ -797,6 +799,8 @@ final class Sender {
                 pumpQuery()
                 return
             }
+            // 队首正在预取：等它完成（完成回调会再次调用 uploadNext），绝不重复下载同一个文件。
+            if prefetching.contains(row.assetId) { return }
             try beginUpload(row)
         } catch {
             finish(.failed("准备上传失败：\(error)"))
