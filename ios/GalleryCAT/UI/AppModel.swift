@@ -79,6 +79,9 @@ final class AppModel: ObservableObject {
     private var listenerStarted = false
     private var engineActive = false
     private var receiverActive = false
+    /// 索引仍有待处理项（或初始扫描未完成）。为 true 时保持屏幕常亮，
+    /// 否则 iOS 自动锁屏 → App 进入 background → pipeline.stop()，索引就停了。
+    private var indexingPending = false
     private var lastSampleDate = Date()
     private var lastSampleBytes: Int64 = 0
     private var lastDoneBytes: Int64 = 0
@@ -505,7 +508,7 @@ final class AppModel: ObservableObject {
                 }
                 self.refreshStats()
             case .background:
-                if self.transferActive || self.receiverActive {
+                if self.transferActive || self.receiverActive || self.indexingPending {
                     self.beginBackgroundTask()
                     self.scheduleBackgroundSuspend(after: 20)
                 } else {
@@ -520,11 +523,13 @@ final class AppModel: ObservableObject {
     }
 
     private func updateActivity() {
-        let active = engineActive || receiverActive
-        if transferActive != active {
-            transferActive = active
+        // transferActive 仍只代表"正在传输/接收"（UI 的停止按钮、前台提示依赖它）。
+        let transferring = engineActive || receiverActive
+        if transferActive != transferring {
+            transferActive = transferring
         }
-        UIApplication.shared.isIdleTimerDisabled = active
+        // 但索引未完成时同样要保持屏幕常亮，否则自动锁屏会让索引停下。
+        UIApplication.shared.isIdleTimerDisabled = transferring || indexingPending
     }
 
     private func beginBackgroundTask() {
@@ -565,6 +570,7 @@ final class AppModel: ObservableObject {
         listenerStarted = false
         engineActive = false
         receiverActive = false
+        indexingPending = false
         updateActivity()
     }
 
@@ -661,6 +667,17 @@ final class AppModel: ObservableObject {
                 if stats.totalFiles > 0 {
                     self.indexProgress = Double(stats.indexedFiles) / Double(stats.totalFiles)
                     self.indexText = "已索引 \(stats.indexedFiles) / \(stats.totalFiles) 项"
+                }
+                // 索引没做完就阻止自动锁屏：锁屏后 App 会被挂起，进度就停在那里。
+                // 只在 App 处于前台且照片权限可用时才算"索引中"。
+                if UIApplication.shared.applicationState == .active {
+                    let authorized = self.photoAuthorization == .authorized || self.photoAuthorization == .limited
+                    let pipelinePending = authorized && !(self.pipeline?.hasCompletedScan() ?? true)
+                    let pending = authorized && (stats.pendingFiles > 0 || pipelinePending)
+                    if self.indexingPending != pending {
+                        self.indexingPending = pending
+                        self.updateActivity()
+                    }
                 }
                 if self.syncPhase != .syncing && self.syncPhase != .connecting && self.syncPhase != .waitingRetry {
                     self.updateSpeed(totalBytes: stats.doneBytes)

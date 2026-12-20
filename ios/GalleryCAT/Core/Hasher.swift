@@ -45,6 +45,22 @@ enum CRCEngine {
         return table
     }
 
+    /// slicing-by-8：8 张 256 项表拼成一个扁平数组，共 2048 项。
+    static func makeTables(_ polynomial: UInt32) -> [UInt32] {
+        let t0 = makeTable(polynomial)
+        var tables = [UInt32](repeating: 0, count: 8 * 256)
+        for i in 0..<256 { tables[i] = t0[i] }
+        for k in 1..<8 {
+            let base = k * 256
+            let prev = (k - 1) * 256
+            for i in 0..<256 {
+                let value = tables[prev + i]
+                tables[base + i] = (value >> 8) ^ tables[Int(value & 0xFF)]
+            }
+        }
+        return tables
+    }
+
     /// 逐字节：crc = (crc >> 8) ^ table[(crc ^ byte) & 0xFF]
     static func update(_ crc: UInt32, data: Data, table: [UInt32]) -> UInt32 {
         if data.isEmpty { return crc }
@@ -63,16 +79,53 @@ enum CRCEngine {
         }
         return value
     }
+
+    /// slicing-by-8：每轮处理 8 字节，数学上与逐字节版本完全等价。
+    /// 已用 zlib.crc32（随机长度 0..512KB+3）和 CRC-32C("123456789")=0xE3069283 核对。
+    static func updateSliced(_ crc: UInt32, data: Data, tables: [UInt32]) -> UInt32 {
+        if data.isEmpty { return crc }
+        var value = crc
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            tables.withUnsafeBufferPointer { (tb: UnsafeBufferPointer<UInt32>) in
+                guard let base = tb.baseAddress else { return }
+                let count = raw.count
+                var i = 0
+                let limit = count - 8
+                while i <= limit {
+                    // 小端读取前 4 字节（反射 CRC 算法）
+                    let b0 = UInt32(raw[i])
+                    let b1 = UInt32(raw[i + 1])
+                    let b2 = UInt32(raw[i + 2])
+                    let b3 = UInt32(raw[i + 3])
+                    value ^= b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+                    let lo = Int(value & 0xFF)
+                    let m1 = Int((value >> 8) & 0xFF)
+                    let m2 = Int((value >> 16) & 0xFF)
+                    let m3 = Int((value >> 24) & 0xFF)
+                    value = base[7 * 256 + lo] ^ base[6 * 256 + m1] ^ base[5 * 256 + m2] ^ base[4 * 256 + m3]
+                        ^ base[3 * 256 + Int(raw[i + 4])] ^ base[2 * 256 + Int(raw[i + 5])]
+                        ^ base[1 * 256 + Int(raw[i + 6])] ^ base[Int(raw[i + 7])]
+                    i += 8
+                }
+                while i < count {
+                    let byte = raw[i]
+                    value = (value >> 8) ^ base[Int((value ^ UInt32(byte)) & 0xFF)]
+                    i += 1
+                }
+            }
+        }
+        return value
+    }
 }
 
 /// CRC-32 IEEE 802.3（zlib / java.util.zip.CRC32 / PNG 使用同一多项式）。
 enum CRC32IEEE {
-    static let table: [UInt32] = CRCEngine.makeTable(0xEDB88320)
+    static let table: [UInt32] = CRCEngine.makeTables(0xEDB88320)
 
     static func begin() -> UInt32 { return 0xFFFFFFFF }
 
     static func update(_ crc: UInt32, data: Data) -> UInt32 {
-        return CRCEngine.update(crc, data: data, table: table)
+        return CRCEngine.updateSliced(crc, data: data, tables: table)
     }
 
     static func finalize(_ crc: UInt32) -> UInt32 {
@@ -86,12 +139,12 @@ enum CRC32IEEE {
 
 /// CRC-32C Castagnoli（iSCSI）。反射多项式 0x82F63B78。
 enum CRC32Castagnoli {
-    static let table: [UInt32] = CRCEngine.makeTable(0x82F63B78)
+    static let table: [UInt32] = CRCEngine.makeTables(0x82F63B78)
 
     static func begin() -> UInt32 { return 0xFFFFFFFF }
 
     static func update(_ crc: UInt32, data: Data) -> UInt32 {
-        return CRCEngine.update(crc, data: data, table: table)
+        return CRCEngine.updateSliced(crc, data: data, tables: table)
     }
 
     static func finalize(_ crc: UInt32) -> UInt32 {
