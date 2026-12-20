@@ -137,6 +137,8 @@ final class IndexPipeline {
     private let queue = DispatchQueue(label: "com.gallerycat.pipeline", qos: .userInitiated)
     private let lock = NSLock()
     private let progressLock = NSLock()
+    /// 保护 worker 线程提交结果时会改动的共享状态（attemptCounts / bytesSincePrune / 日志计数）
+    private let commitLock = NSLock()
 
     private var running = false
     private var loopActive = false
@@ -148,8 +150,7 @@ final class IndexPipeline {
     private let stagingBudget: Int64 = 4 * 1024 * 1024 * 1024
     private var bytesSincePrune: Int64 = 0
     private var didInitialPrune = false
-    // 仅用于日志诊断：本机阶段每 25 批汇总一次成功/仅云端数量
-    private var localBatchesSinceLog = 0
+    // 仅用于日志诊断：本机阶段每 200 项汇总一次成功/仅云端数量
     private var localOkSinceLog = 0
     private var localCloudSinceLog = 0
     private var cloudPhaseAnnounced = false
@@ -330,7 +331,7 @@ final class IndexPipeline {
             try processRecords(localRecords, allowNetwork: false)
             return true
         }
-        let cloudRecords = try store.cloudPendingRecords(limit: 16)
+        let cloudRecords = try store.cloudPendingRecords(limit: 64)
         if cloudRecords.isEmpty { return false }
         if !cloudPhaseAnnounced {
             cloudPhaseAnnounced = true
@@ -341,27 +342,30 @@ final class IndexPipeline {
     }
 
     private func processRecords(_ records: [OutgoingRecord], allowNetwork: Bool) throws {
-        // 关键优化：多个资产并行处理。
-        // 之前是单线程串行——每张照片先等 iCloud 原图下载完，再算 CRC，再下一张；
-        // 绝大部分时间其实卡在下载等待上。现在下载（网络等待）与指纹计算（CPU）可以重叠。
-        // 数据库写入仍然回到本串行队列按顺序完成（Store 自身也是串行队列）。
-        let box = IndexResultBox<IndexOutcome>(count: records.count)
-        // 注意：不能用 DispatchQueue.concurrentPerform —— 它的实际并行度会被压到 CPU 核数（约 6），
-        // 而云端阶段绝大部分时间在等 iCloud 网络响应。这里用显式并发队列 + DispatchGroup，
-        // 让更多下载请求同时在途（线程阻塞在信号量上时 libdispatch 会补线程）。
+        // 并发处理 + 每张完成立即提交：
+        // 旧实现等整批 group.wait 后才统一写 DB——同批里只要有一张慢视频（iCloud 下到 99% 卡住），
+        // 其余已完成的结果也不落库、不显示，界面“已索引”就长时间不动。
+        // 现在每张在自己的线程里算完指纹就立即提交（commitLock 串行化共享状态与 DB 写入）。
+        // 流式调度：用信号量把并发限制住；谁先完成谁先提交，并立刻补位处理下一条，
+        // 不再出现"等最慢的一张才能开始下一批"。
+        let maxInFlight = allowNetwork ? 16 : 8
+        let gate = DispatchSemaphore(value: maxInFlight)
         let group = DispatchGroup()
         let workerQoS: DispatchQoS.QoSClass = allowNetwork ? .utility : .userInitiated
-        for index in 0..<records.count {
+        for record in records {
+            gate.wait()
             group.enter()
             DispatchQueue.global(qos: workerQoS).async {
-                defer { group.leave() }
-                let record = records[index]
+                defer {
+                    gate.signal()
+                    group.leave()
+                }
                 let metadata = self.library.metadata(forAssetId: record.assetId)
                 let filename = metadata?.filename ?? record.assetId
-                // 本地阶段：先看 PhotoKit 的本地可用标记，明确是"仅云端"的直接跳过，
+                // 本地阶段：先看 PhotoKit 的本地可用标记，明确是“仅云端”的直接跳过，
                 // 不去碰网络、也不等待超时。
                 if !allowNetwork, Library.isLocallyAvailable(assetId: record.assetId) == false {
-                    box.set(index, .needsCloud)
+                    self.commitOutcome(.needsCloud, record: record, allowNetwork: allowNetwork)
                     return
                 }
                 let stagedURL = self.staging.url(forAssetId: record.assetId)
@@ -370,37 +374,35 @@ final class IndexPipeline {
                         self?.reportDownload(filename: filename, fraction: fraction)
                     }, allowNetwork: allowNetwork, timeout: allowNetwork ? 1800 : 15)
                 } catch {
-                    box.set(index, .stageFailed(filename: filename, message: "\(error)"))
+                    self.commitOutcome(.stageFailed(filename: filename, message: "\(error)"), record: record, allowNetwork: allowNetwork)
                     return
                 }
                 do {
                     let contentId = try ContentFingerprint.computeFile(at: stagedURL)
-                    box.set(index, .ok(filename: filename, metadata: metadata, stagedURL: stagedURL, contentId: contentId))
+                    self.commitOutcome(.ok(filename: filename, metadata: metadata, stagedURL: stagedURL, contentId: contentId), record: record, allowNetwork: allowNetwork)
                 } catch {
-                    box.set(index, .hashFailed(filename: filename, message: "\(error)"))
+                    self.commitOutcome(.hashFailed(filename: filename, message: "\(error)"), record: record, allowNetwork: allowNetwork)
                 }
             }
         }
         group.wait()
+    }
 
-        var okCount = 0
-        var localCloudCount = 0
-        for index in 0..<records.count {
-            let record = records[index]
-            guard let outcome = box.get(index) else { continue }
-            switch outcome {
-            case .needsCloud:
-                localCloudCount += 1
+    /// 一张媒体处理完后立即落库并汇报进度（可能来自任意 worker 线程，用 commitLock 串行化）。
+    private func commitOutcome(_ outcome: IndexOutcome, record: OutgoingRecord, allowNetwork: Bool) {
+        commitLock.lock()
+        defer { commitLock.unlock() }
+        switch outcome {
+        case .needsCloud:
+            localCloudSinceLog += 1
+            try? store.markNeedsCloud(assetId: record.assetId)
+        case .stageFailed(let filename, let message):
+            if !allowNetwork {
+                // 纯本地读取失败 = 该资源只在 iCloud（或暂时读不到）：先打标记，
+                // 等本机已有的全部处理完，再在联网阶段重新处理。
+                localCloudSinceLog += 1
                 try? store.markNeedsCloud(assetId: record.assetId)
-                continue
-            case .stageFailed(let filename, let message):
-                if !allowNetwork {
-                    // 纯本地读取失败 = 该资源只在 iCloud（或暂时读不到）：先打标记，
-                    // 等本机已有的全部处理完，再在联网阶段重新处理。
-                    localCloudCount += 1
-                    try? store.markNeedsCloud(assetId: record.assetId)
-                    continue
-                }
+            } else {
                 let attempts = (attemptCounts[record.assetId] ?? 0) + 1
                 attemptCounts[record.assetId] = attempts
                 onLog?("读取原图失败（\(filename)）：\(message)")
@@ -408,17 +410,19 @@ final class IndexPipeline {
                     attemptCounts.removeValue(forKey: record.assetId)
                     try? store.setState(assetId: record.assetId, state: .failed, failCount: attempts)
                 }
-            case .hashFailed(let filename, let message):
-                let attempts = (attemptCounts[record.assetId] ?? 0) + 1
-                attemptCounts[record.assetId] = attempts
-                onLog?("计算指纹失败（\(filename)）：\(message)")
-                if attempts >= 3 {
-                    attemptCounts.removeValue(forKey: record.assetId)
-                    try? store.setState(assetId: record.assetId, state: .failed, failCount: attempts)
-                }
-            case .ok(let filename, let metadata, let stagedURL, let contentId):
+            }
+        case .hashFailed(let filename, let message):
+            let attempts = (attemptCounts[record.assetId] ?? 0) + 1
+            attemptCounts[record.assetId] = attempts
+            onLog?("计算指纹失败（\(filename)）：\(message)")
+            if attempts >= 3 {
                 attemptCounts.removeValue(forKey: record.assetId)
-                let actualSize = contentId.sizeInt64 ?? record.size
+                try? store.setState(assetId: record.assetId, state: .failed, failCount: attempts)
+            }
+        case .ok(let filename, let metadata, let stagedURL, let contentId):
+            attemptCounts.removeValue(forKey: record.assetId)
+            let actualSize = contentId.sizeInt64 ?? record.size
+            do {
                 try store.setContentId(assetId: record.assetId, contentId: contentId, stagedPath: stagedURL.path, state: .hashed)
                 try store.updateOutgoingSize(assetId: record.assetId, size: actualSize)
                 // content 表的 media_id 必须是真实 PHAsset 的 localIdentifier：
@@ -439,19 +443,15 @@ final class IndexPipeline {
                     staging.prune(maxBytes: stagingBudget)
                 }
                 publishProgress(currentName: filename, downloading: false, fraction: 1)
-                okCount += 1
+                if !allowNetwork { localOkSinceLog += 1 }
+            } catch {
+                onLog?("写入索引失败（\(filename)）：\(error)")
             }
         }
-        if !allowNetwork {
-            localBatchesSinceLog += 1
-            localOkSinceLog += okCount
-            localCloudSinceLog += localCloudCount
-            if localBatchesSinceLog >= 25 {
-                onLog?("本机照片索引进度：最近 \(localBatchesSinceLog * 8) 项中成功 \(localOkSinceLog) 张，仅存于 iCloud \(localCloudSinceLog) 张")
-                localBatchesSinceLog = 0
-                localOkSinceLog = 0
-                localCloudSinceLog = 0
-            }
+        if !allowNetwork, localOkSinceLog + localCloudSinceLog >= 200 {
+            onLog?("本机照片索引进度：最近 \(localOkSinceLog + localCloudSinceLog) 项中成功 \(localOkSinceLog) 张，仅存于 iCloud \(localCloudSinceLog) 张")
+            localOkSinceLog = 0
+            localCloudSinceLog = 0
         }
     }
 
