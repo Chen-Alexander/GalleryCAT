@@ -558,9 +558,12 @@ final class Sender {
     private var watchdog: DispatchWorkItem?
     private var emptyPolls = 0
     // 发送预取：后台并行暂存接下来的待发送原图，和当前上传/校验重叠，避免串行等 iCloud。
+    // 下载是 I/O 等待（信号量阻塞），可以多于 CPU 核数；用 16 路并发 + 字节预算限制占用。
     private var prefetching: Set<String> = []
     private var prefetched: Set<String> = []
-    private let prefetchWindow = 6
+    private var prefetchSizes: [String: Int64] = [:]
+    private let prefetchWindow = 16
+    private let prefetchByteBudget: Int64 = 2_500_000_000
 
     init(store: Store, library: Library, staging: Staging, pipeline: IndexPipeline, localName: String) {
         self.store = store
@@ -617,6 +620,7 @@ final class Sender {
             staging.unprotect(staging.url(forAssetId: id))
         }
         prefetched.removeAll()
+        prefetchSizes.removeAll()
         phase = .done
         if let reason = reason {
             onLog?(reason)
@@ -631,6 +635,7 @@ final class Sender {
         let free = prefetchWindow - prefetching.count - prefetched.count
         guard free > 0 else { return }
         let currentId = current?.record.assetId
+        var usedBytes = prefetchSizes.values.reduce(0, +)
         let rows: [OutgoingRecord]
         do {
             rows = try store.needUploadRecords(limit: prefetchWindow * 4)
@@ -643,14 +648,20 @@ final class Sender {
             let id = row.assetId
             if id == currentId || prefetched.contains(id) || prefetching.contains(id) { continue }
             guard let contentId = row.contentId else { continue }
+            let rowSize = contentId.sizeInt64 ?? max(0, row.size)
+            if usedBytes > 0 && usedBytes + rowSize > prefetchByteBudget { break }
             let url = staging.url(forAssetId: id)
             if FileManager.default.fileExists(atPath: url.path) {
                 staging.protect(url)
                 prefetched.insert(id)
+                prefetchSizes[id] = rowSize
+                usedBytes += rowSize
                 started += 1
                 continue
             }
             prefetching.insert(id)
+            prefetchSizes[id] = rowSize
+            usedBytes += rowSize
             started += 1
             let filename = library.metadata(forAssetId: id)?.filename ?? id
             DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -678,8 +689,9 @@ final class Sender {
                     if ready, self.running {
                         self.prefetched.insert(id)
                         self.staging.protect(url)
-                    } else if ready {
-                        try? FileManager.default.removeItem(at: url)
+                    } else {
+                        self.prefetchSizes.removeValue(forKey: id)
+                        if ready { try? FileManager.default.removeItem(at: url) }
                     }
                     self.schedulePrefetch()
                 }
@@ -794,6 +806,7 @@ final class Sender {
     private func beginUpload(_ row: OutgoingRecord) throws {
         guard running, current == nil else { return }
         prefetched.remove(row.assetId)
+        prefetchSizes.removeValue(forKey: row.assetId)
         guard let session = session else {
             finish(.disconnected("连接已关闭"))
             return
