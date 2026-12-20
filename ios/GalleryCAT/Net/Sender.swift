@@ -557,6 +557,10 @@ final class Sender {
     private var statsTimer: DispatchSourceTimer?
     private var watchdog: DispatchWorkItem?
     private var emptyPolls = 0
+    // 发送预取：后台并行暂存接下来的待发送原图，和当前上传/校验重叠，避免串行等 iCloud。
+    private var prefetching: Set<String> = []
+    private var prefetched: Set<String> = []
+    private let prefetchWindow = 6
 
     init(store: Store, library: Library, staging: Staging, pipeline: IndexPipeline, localName: String) {
         self.store = store
@@ -608,9 +612,78 @@ final class Sender {
             closeContext(context)
             current = nil
         }
+        // 预取好的暂存文件仍留着（重连后可复用），但解除保护，由 staging.prune 按预算回收。
+        for id in prefetched {
+            staging.unprotect(staging.url(forAssetId: id))
+        }
+        prefetched.removeAll()
         phase = .done
         if let reason = reason {
             onLog?(reason)
+        }
+    }
+
+    /// 后台预取接下来的待发送原图：
+    /// 之前是串行的（下载 → 算指纹 → 发送 → 下一张），实测 iCloud 重新下载占了约 77% 时间。
+    /// 现在发送当前文件的同时，最多并行暂存 N 张后续文件（校验指纹相同才标记就绪）。
+    private func schedulePrefetch() {
+        guard running, session != nil else { return }
+        let free = prefetchWindow - prefetching.count - prefetched.count
+        guard free > 0 else { return }
+        let currentId = current?.record.assetId
+        let rows: [OutgoingRecord]
+        do {
+            rows = try store.needUploadRecords(limit: prefetchWindow * 4)
+        } catch {
+            return
+        }
+        var started = 0
+        for row in rows {
+            if started >= free { break }
+            let id = row.assetId
+            if id == currentId || prefetched.contains(id) || prefetching.contains(id) { continue }
+            guard let contentId = row.contentId else { continue }
+            let url = staging.url(forAssetId: id)
+            if FileManager.default.fileExists(atPath: url.path) {
+                staging.protect(url)
+                prefetched.insert(id)
+                started += 1
+                continue
+            }
+            prefetching.insert(id)
+            started += 1
+            let filename = library.metadata(forAssetId: id)?.filename ?? id
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let self = self else { return }
+                var failure: String? = nil
+                var ready = false
+                do {
+                    _ = try self.library.stage(assetId: id, to: url, onProgress: nil)
+                    let recomputed = try ContentFingerprint.computeFile(at: url)
+                    if recomputed == contentId {
+                        ready = true
+                    } else {
+                        try? FileManager.default.removeItem(at: url)
+                        failure = "预取发现内容已变化：\(filename)"
+                    }
+                } catch {
+                    try? FileManager.default.removeItem(at: url)
+                    failure = "预取失败（稍后按原流程重试）：\(filename)：\(error)"
+                }
+                self.queue.async {
+                    self.prefetching.remove(id)
+                    if let failure = failure {
+                        self.onLog?(failure)
+                    }
+                    if ready, self.running {
+                        self.prefetched.insert(id)
+                        self.staging.protect(url)
+                    } else if ready {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                    self.schedulePrefetch()
+                }
+            }
         }
     }
 
@@ -695,6 +768,7 @@ final class Sender {
             }
             pendingQuery = []
             phase = .idle
+            schedulePrefetch()
             uploadNext()
         } catch {
             protocolFailure("QUERY_RESULT 解析失败：\(error)")
@@ -705,6 +779,7 @@ final class Sender {
 
     private func uploadNext() {
         guard running, phase == .idle else { return }
+        schedulePrefetch()
         do {
             guard let row = try store.nextNeedUpload() else {
                 pumpQuery()
@@ -718,6 +793,7 @@ final class Sender {
 
     private func beginUpload(_ row: OutgoingRecord) throws {
         guard running, current == nil else { return }
+        prefetched.remove(row.assetId)
         guard let session = session else {
             finish(.disconnected("连接已关闭"))
             return
@@ -810,6 +886,8 @@ final class Sender {
         reportProgress(phaseText: "发送 \(metadata.filename)")
         armWatchdog(seconds: 60, reason: "等待 PUT_RESUME 超时")
         session.send(.putBegin, body: writer.data)
+        // 发送这张的同时把后续几张的下载/暂存并行跑起来
+        schedulePrefetch()
     }
 
     private func handlePutResume(body: Data) {
@@ -953,6 +1031,7 @@ final class Sender {
         phase = .idle
         onLog?("已发送 \(context.filename)\(remotePath.isEmpty ? "" : " → \(remotePath)")")
         reportProgress(phaseText: "已完成 \(context.filename)")
+        schedulePrefetch()
         uploadNext()
     }
 

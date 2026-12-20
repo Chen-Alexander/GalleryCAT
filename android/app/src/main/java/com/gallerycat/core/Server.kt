@@ -16,7 +16,9 @@ class GcatServer(
     private val index: ContentIndex,
     private val sink: PartStore,
     private val logger: Logger = Logger {},
-    private val port: Int = Proto.PORT
+    private val port: Int = Proto.PORT,
+    /** 接收进度回调（后台线程调用），只赋值给 StateFlow，不要在这里直接碰 UI。 */
+    private val onReceiveProgress: ((ReceiveProgress) -> Unit)? = null
 ) {
     @Volatile
     private var running = false
@@ -88,6 +90,35 @@ class GcatServer(
         activeConnections++
         activeSocket = socket
         var peerName = "?"
+        // 接收进度（只在本连接线程内维护，通过回调发给 UI）
+        var doneFiles = 0
+        var doneBytes = 0L
+        var skipped = 0
+        var currentName = ""
+        var currentOffset = 0L
+        var currentSize = 0L
+        var sessionStartNs = System.nanoTime()
+        var lastEmitNs = 0L
+        fun emit(active: Boolean, force: Boolean) {
+            val callback = onReceiveProgress ?: return
+            val now = System.nanoTime()
+            if (!force && now - lastEmitNs < 200_000_000L) return
+            lastEmitNs = now
+            val elapsedSec = ((now - sessionStartNs) / 1_000_000_000.0).coerceAtLeast(0.001)
+            callback(
+                ReceiveProgress(
+                    active = active,
+                    peerName = peerName,
+                    doneFiles = doneFiles,
+                    doneBytes = doneBytes,
+                    currentName = currentName,
+                    currentOffset = currentOffset,
+                    currentSize = currentSize,
+                    skipped = skipped,
+                    speedBps = ((doneBytes + currentOffset) / elapsedSec).toLong()
+                )
+            )
+        }
         try {
             socket.tcpNoDelay = true
             socket.soTimeout = 60_000
@@ -95,6 +126,8 @@ class GcatServer(
             val hs = Handshake.server(session, identity.id, identity.name, pinProvider(), guard)
             peerName = hs.peer.name
             logger.log("已认证: $peerName")
+            sessionStartNs = System.nanoTime()
+            emit(true, true)
 
             var curId: ByteArray? = null
             var curSize = 0L
@@ -160,6 +193,8 @@ class GcatServer(
                                 BodyWriter().u8(1).str(existing).bytes()
                             )
                             curId = null
+                            skipped += 1
+                            emit(true, true)
                             continue
                         }
                         val meta = IncomingMeta(name, mime, captured, device)
@@ -178,7 +213,11 @@ class GcatServer(
                         curMeta = meta
                         expected = offset
                         logger.log("接收 ${name.take(40)} ($size B)，从 $offset 继续")
+                        currentName = name.take(80)
+                        currentOffset = offset
+                        currentSize = size
                         session.send(Proto.F_PUT_RESUME, BodyWriter().u64(offset).bytes())
+                        emit(true, true)
                     }
 
                     Proto.F_DATA -> {
@@ -200,6 +239,8 @@ class GcatServer(
                         sink.write(id, expected, data, 0, len)
                         expected += len
                         if (expected > curSize) throw ProtocolException("接收字节超过声明长度")
+                        currentOffset = expected
+                        emit(true, false)
                     }
 
                     Proto.F_PUT_END -> {
@@ -229,6 +270,10 @@ class GcatServer(
                             index.put(id, curSize, path, curMeta?.captured ?: 0L, peerName)
                             session.send(Proto.F_PUT_ACK, BodyWriter().u8(1).str(path).bytes())
                             logger.log("已入库: $path")
+                            doneFiles += 1
+                            doneBytes += curSize
+                            currentOffset = curSize
+                            emit(true, true)
                         } catch (e: HashMismatchException) {
                             sink.abort(id)
                             session.send(
@@ -263,6 +308,7 @@ class GcatServer(
         } finally {
             if (activeSocket === socket) activeSocket = null
             activeConnections--
+            emit(false, true)
         }
     }
 }

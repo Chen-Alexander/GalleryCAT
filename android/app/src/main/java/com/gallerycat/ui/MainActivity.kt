@@ -129,23 +129,13 @@ class MainActivity : AppCompatActivity() {
                     AppState.peers.collect { peers -> renderPeers(peers) }
                 }
                 launch {
-                    AppState.progress.collect { p ->
-                        if (p == null) {
-                            b.tvProgress.text = if (AppState.syncing.value) "同步中…" else "空闲"
-                            b.pbProgress.isIndeterminate = false
-                            b.pbProgress.progress = 0
-                            b.tvSpeed.text = ""
-                        } else {
-                            b.tvProgress.text = "${p.state} ${p.doneFiles}/${p.totalFiles}  ${formatBytes(p.doneBytes)} / ${formatBytes(p.totalBytes)}"
-                            if (p.totalBytes > 0) {
-                                b.pbProgress.isIndeterminate = false
-                                b.pbProgress.progress = ((p.doneBytes * 100) / p.totalBytes).toInt().coerceIn(0, 100)
-                            } else {
-                                b.pbProgress.isIndeterminate = true
-                            }
-                            b.tvSpeed.text = "${formatBytes(p.speedBps)}/s · 跳过 ${p.skipped} · ${p.currentName}"
-                        }
-                    }
+                    AppState.progress.collect { renderProgress() }
+                }
+                launch {
+                    AppState.receiveProgress.collect { renderProgress() }
+                }
+                launch {
+                    AppState.syncing.collect { renderProgress() }
                 }
                 launch {
                     AppState.logs.collect { lines ->
@@ -173,9 +163,53 @@ class MainActivity : AppCompatActivity() {
                 launch {
                     AppState.receiving.collect { r ->
                         setSwitchSilently(r)
+                        renderProgress()
                     }
                 }
             }
+        }
+    }
+
+    /** 进度面板统一渲染：优先显示本机发送，其次显示本机作为仓库端接收的实时进度。 */
+    private fun renderProgress() {
+        val p = AppState.progress.value
+        if (AppState.syncing.value && p != null) {
+            b.tvProgress.text = "${p.state} ${p.doneFiles}/${p.totalFiles}  ${formatBytes(p.doneBytes)} / ${formatBytes(p.totalBytes)}"
+            if (p.totalBytes > 0) {
+                b.pbProgress.isIndeterminate = false
+                b.pbProgress.progress = ((p.doneBytes * 100) / p.totalBytes).toInt().coerceIn(0, 100)
+            } else {
+                b.pbProgress.isIndeterminate = true
+            }
+            b.tvSpeed.text = "${formatBytes(p.speedBps)}/s · 跳过 ${p.skipped} · ${p.currentName}"
+            return
+        }
+        val r = AppState.receiveProgress.value
+        if (r != null && r.active) {
+            var title = "正在接收 ${r.peerName}：已入库 ${r.doneFiles} 个 · ${formatBytes(r.doneBytes)}"
+            if (r.skipped > 0) title += " · 跳过重复 ${r.skipped}"
+            b.tvProgress.text = title
+            if (r.currentSize > 0) {
+                b.pbProgress.isIndeterminate = false
+                b.pbProgress.progress = ((r.currentOffset * 100) / r.currentSize).toInt().coerceIn(0, 100)
+            } else {
+                b.pbProgress.isIndeterminate = true
+            }
+            b.tvSpeed.text = "${formatBytes(r.speedBps)}/s · 当前 ${r.currentName} ${formatBytes(r.currentOffset)} / ${formatBytes(r.currentSize)}"
+        } else if (r != null && (r.doneFiles > 0 || r.skipped > 0)) {
+            b.tvProgress.text = "接收结束：新增 ${r.doneFiles} 个（${formatBytes(r.doneBytes)}）· 跳过重复 ${r.skipped}"
+            b.pbProgress.isIndeterminate = false
+            b.pbProgress.progress = 0
+            b.tvSpeed.text = ""
+        } else if (AppState.syncing.value) {
+            b.tvProgress.text = "同步中…"
+            b.pbProgress.isIndeterminate = true
+            b.tvSpeed.text = ""
+        } else {
+            b.tvProgress.text = "空闲"
+            b.pbProgress.isIndeterminate = false
+            b.pbProgress.progress = 0
+            b.tvSpeed.text = ""
         }
     }
 

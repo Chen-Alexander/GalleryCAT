@@ -8,6 +8,7 @@ import com.gallerycat.core.Crypto
 import com.gallerycat.core.GcatServer
 import com.gallerycat.core.Logger
 import com.gallerycat.core.PeerIdentity
+import com.gallerycat.core.ReceiveProgress
 import com.gallerycat.core.ProgressListener
 import com.gallerycat.core.SendProgress
 import com.gallerycat.core.SyncCancelledException
@@ -41,6 +42,8 @@ object AppState {
     val logs = MutableStateFlow<List<String>>(emptyList())
     val peers = MutableStateFlow<List<LanDiscovery.Peer>>(emptyList())
     val progress = MutableStateFlow<SendProgress?>(null)
+    /** 本机作为仓库端（接收方）时的实时进度；空闲时为 null。 */
+    val receiveProgress = MutableStateFlow<ReceiveProgress?>(null)
     val receiving = MutableStateFlow(false)
     val syncing = MutableStateFlow(false)
     val baselineText = MutableStateFlow<String?>(null)
@@ -167,12 +170,21 @@ object AppState {
         }
         return try {
             sink.cleanupStale()
+            receiveProgress.value = null
             val s = GcatServer(
                 identity = identity,
                 pinProvider = { pin.value },
                 index = index,
                 sink = sink,
-                logger = Logger { log(it) }
+                logger = Logger { log(it) },
+                onReceiveProgress = { p ->
+                    val previous = receiveProgress.value
+                    receiveProgress.value = p
+                    if (previous == null || previous.doneFiles != p.doneFiles) {
+                        // 入库计数随接收实时刷新（UI 的“已索引内容”）
+                        indexedCount.value = index.rawCount()
+                    }
+                }
             )
             s.start()
             server = s
@@ -193,6 +205,7 @@ object AppState {
         server = null
         discovery.stopAdvertise()
         receiving.value = false
+        receiveProgress.value = null
         log("接收模式已关闭")
     }
 

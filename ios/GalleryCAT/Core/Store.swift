@@ -638,6 +638,27 @@ final class Store {
         }
     }
 
+    /// 取接下来要发送的最多 `limit` 条（与 nextNeedUpload 同序），供后台预取。
+    func needUploadRecords(limit: Int) throws -> [OutgoingRecord] {
+        return try withDatabase { database in
+            let statement = try database.prepare("""
+            SELECT asset_id, size, mtime, content_id, state, fail_count, staged_path
+            FROM outgoing
+            WHERE content_id IS NOT NULL AND state = 'need_upload'
+            ORDER BY updated_at ASC, asset_id ASC
+            LIMIT ?
+            """)
+            statement.bindInt64(1, Int64(limit))
+            var records: [OutgoingRecord] = []
+            while try statement.step() {
+                if let record = Store.outgoingRecord(from: statement) {
+                    records.append(record)
+                }
+            }
+            return records
+        }
+    }
+
     func nextNeedUpload() throws -> OutgoingRecord? {
         return try withDatabase { database in
             let statement = try database.prepare("""

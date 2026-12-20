@@ -80,6 +80,22 @@ interface ProgressListener {
     fun onLog(line: String)
 }
 
+/** 接收端（仓库端）的实时进度，供安卓 UI 展示；每次回调都是一份完整快照。 */
+data class ReceiveProgress(
+    val active: Boolean,
+    val peerName: String,
+    /** 本次会话已完整入库的文件数（不含因重复而跳过的）。 */
+    val doneFiles: Int,
+    val doneBytes: Long,
+    val currentName: String,
+    /** 当前文件已接收到的字节偏移。 */
+    val currentOffset: Long,
+    val currentSize: Long,
+    /** 对端已有 / 重复内容而跳过的文件数。 */
+    val skipped: Int,
+    val speedBps: Long
+)
+
 /** 通用日志接口，Android 与 JVM 测试各给一个实现。 */
 fun interface Logger {
     fun log(line: String)
