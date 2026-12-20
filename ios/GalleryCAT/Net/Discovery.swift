@@ -237,22 +237,25 @@ final class Discovery {
         for result in results {
             guard case let .bonjour(txtRecord) = result.metadata else {
                 skipped += 1
+                onLog?("发现记录元数据不是 Bonjour：endpoint=\(result.endpoint)")
                 continue
             }
-            guard let idHex = txtRecord["id"], idHex.count == Proto.deviceIdLength * 2 else {
+            let rawId = txtRecord["id"]
+            let rawName = txtRecord["name"]
+            guard let idHex = rawId, idHex.count == Proto.deviceIdLength * 2 else {
                 skipped += 1
-                self.onLog?("发现记录缺少有效 id，跳过：\(result.endpoint)")
+                self.onLog?("发现记录 id 无效：rawId=\(rawId ?? "nil") rawName=\(rawName ?? "nil") endpoint=\(result.endpoint) txt=\(txtRecord)")
                 continue
             }
             if idHex == localIdHex {
                 skipped += 1
                 continue
             }
-            let name = txtRecord["name"] ?? "未知设备"
+            let name = rawName ?? "未知设备"
             updated[idHex] = DiscoveredPeer(id: idHex, name: name, endpoint: result.endpoint)
         }
         if !results.isEmpty {
-            onLog?("解析发现记录：有效 \(updated.count) 台，跳过 \(skipped) 条")
+            onLog?("解析发现记录：有效 \(updated.count) 台，跳过 \(skipped) 条（localIdHex=\(localIdHex.isEmpty ? "unset" : localIdHex)）")
         }
         let sorted = Array(updated.values).sorted { lhs, rhs in
             return lhs.name.localizedCompare(rhs.name) == .orderedAscending
