@@ -224,6 +224,7 @@ final class Store {
         let database = try SQLiteDatabase(path: path)
         self.database = database
         try createSchema(database)
+        rebaseStoredAbsolutePaths(database)
     }
 
     func close() {
@@ -284,6 +285,54 @@ final class Store {
         """)
         // 旧库迁移：给 outgoing 补 needs_cloud 列（列已存在时 SQLite 会报错，忽略即可）。
         try? database.execute("ALTER TABLE outgoing ADD COLUMN needs_cloud INTEGER NOT NULL DEFAULT 0")
+    }
+
+    /// 覆盖安装（Sideloadly 重签）后 App 数据容器的 UUID 可能变化，数据库里存过的绝对路径
+    /// （staged_path / content.path / live_pairs 两列）会指向旧容器而无法访问（NSCocoaError 513）。
+    /// 启动时把这些路径的容器前缀替换成当前 NSHomeDirectory()，文件本身已随容器迁移。
+    private func rebaseStoredAbsolutePaths(_ database: SQLiteDatabase) {
+        let home = NSHomeDirectory()
+        let columns: [(String, String)] = [
+            ("outgoing", "staged_path"),
+            ("content", "path"),
+            ("live_pairs", "still_path"),
+            ("live_pairs", "video_path")
+        ]
+        for (table, column) in columns {
+            var rows: [(Int64, String)] = []
+            do {
+                let statement = try database.prepare("SELECT rowid, \(column) FROM \(table) WHERE \(column) IS NOT NULL AND \(column) != ''")
+                while try statement.step() {
+                    if let value = statement.columnText(1) {
+                        rows.append((statement.columnInt64(0), value))
+                    }
+                }
+            } catch {
+                continue
+            }
+            if rows.isEmpty { continue }
+            let update: SQLiteStatement?
+            do {
+                update = try database.prepare("UPDATE \(table) SET \(column) = ? WHERE rowid = ?")
+            } catch {
+                continue
+            }
+            for (rowid, oldPath) in rows {
+                // 找到路径中属于 App 容器的固定段（Library/ 或 Documents/），保留其后缀。
+                let libraryRange = oldPath.range(of: "/Library/", options: .backwards)
+                let documentsRange = oldPath.range(of: "/Documents/", options: .backwards)
+                let range = libraryRange ?? documentsRange
+                guard let marker = range else { continue }
+                let root = String(oldPath[..<marker.lowerBound])
+                if root == home { continue }
+                let newPath = home + String(oldPath[marker.lowerBound...])
+                update?.reset()
+                update?.clearBindings()
+                update?.bindText(1, newPath)
+                update?.bindInt64(2, rowid)
+                _ = try? update?.step()
+            }
+        }
     }
 
     // MARK: content

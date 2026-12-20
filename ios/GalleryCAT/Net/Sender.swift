@@ -735,11 +735,11 @@ final class Sender {
             return
         }
 
-        let stagedURL: URL
-        if let path = row.stagedPath, !path.isEmpty {
-            stagedURL = URL(fileURLWithPath: path)
-        } else {
-            stagedURL = staging.url(forAssetId: row.assetId)
+        // 容器 UUID 可能在覆盖安装后变化：数据库里存的绝对 staged_path 可能属于旧容器，
+        // 写进去会报 NSCocoaError 513（Operation not permitted）。始终按当前容器重新计算路径。
+        let stagedURL = staging.url(forAssetId: row.assetId)
+        if let path = row.stagedPath, path != stagedURL.path {
+            try? store.setStagedPath(assetId: row.assetId, path: nil)
         }
 
         var restaged = false
@@ -748,6 +748,7 @@ final class Sender {
             do {
                 _ = try library.stage(assetId: row.assetId, to: stagedURL, onProgress: nil)
                 restaged = true
+                try? store.setStagedPath(assetId: row.assetId, path: stagedURL.path)
             } catch {
                 let fails = (try? store.bumpFailCount(assetId: row.assetId)) ?? (row.failCount + 1)
                 try? store.setState(
