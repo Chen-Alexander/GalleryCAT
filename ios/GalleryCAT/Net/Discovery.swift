@@ -195,6 +195,7 @@ final class Discovery {
             switch state {
             case .ready:
                 self.browserFailures = 0
+                self.onLog?("设备发现浏览器就绪（\(Proto.serviceType)）")
             case .failed(let error):
                 // NWBrowser 进入 failed 后不可恢复，必须 cancel 后新建实例（Apple 文档明确要求）。
                 self.onLog?("设备发现失败：\(error.localizedDescription)，2 秒后自动重试")
@@ -207,6 +208,7 @@ final class Discovery {
         }
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self = self else { return }
+            self.onLog?("局域网发现结果变化：当前 \(results.count) 条记录")
             self.applyBrowseResults(results)
         }
         browser.start(queue: queue)
@@ -231,12 +233,26 @@ final class Discovery {
 
     private func applyBrowseResults(_ results: Set<NWBrowser.Result>) {
         var updated: [String: DiscoveredPeer] = [:]
+        var skipped = 0
         for result in results {
-            guard case let .bonjour(txtRecord) = result.metadata else { continue }
-            guard let idHex = txtRecord["id"], idHex.count == Proto.deviceIdLength * 2 else { continue }
-            if idHex == localIdHex { continue }
+            guard case let .bonjour(txtRecord) = result.metadata else {
+                skipped += 1
+                continue
+            }
+            guard let idHex = txtRecord["id"], idHex.count == Proto.deviceIdLength * 2 else {
+                skipped += 1
+                self.onLog?("发现记录缺少有效 id，跳过：\(result.endpoint)")
+                continue
+            }
+            if idHex == localIdHex {
+                skipped += 1
+                continue
+            }
             let name = txtRecord["name"] ?? "未知设备"
             updated[idHex] = DiscoveredPeer(id: idHex, name: name, endpoint: result.endpoint)
+        }
+        if !results.isEmpty {
+            onLog?("解析发现记录：有效 \(updated.count) 台，跳过 \(skipped) 条")
         }
         let sorted = Array(updated.values).sorted { lhs, rhs in
             return lhs.name.localizedCompare(rhs.name) == .orderedAscending

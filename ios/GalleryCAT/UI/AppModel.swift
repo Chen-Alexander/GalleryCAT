@@ -714,6 +714,40 @@ final class AppModel: ObservableObject {
             if self.logs.count > self.maxLogEntries {
                 self.logs.removeLast(self.logs.count - self.maxLogEntries)
             }
+            AppModel.appendLogToFile(message, isError: isError)
+        }
+    }
+
+    // 诊断用：日志同时追加到 Documents/gallerycat.log，可用 pymobiledevice3 apps pull 拉出来。
+    private static let logFileQueue = DispatchQueue(label: "com.gallerycat.filelog")
+    private static let logFileFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter
+    }()
+
+    private static func appendLogToFile(_ message: String, isError: Bool) {
+        let line = "\(logFileFormatter.string(from: Date())) \(isError ? "[ERR] " : "")\(message)\n"
+        logFileQueue.async {
+            let fileManager = FileManager.default
+            guard let documents = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first,
+                  let data = line.data(using: .utf8) else { return }
+            let url = documents.appendingPathComponent("gallerycat.log")
+            if let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? NSNumber, size.intValue > 2_000_000 {
+                // 超过 2MB 就轮换，避免无限增长
+                let old = documents.appendingPathComponent("gallerycat.log.old")
+                try? fileManager.removeItem(at: old)
+                try? fileManager.moveItem(at: url, to: old)
+            }
+            if !fileManager.fileExists(atPath: url.path) {
+                fileManager.createFile(atPath: url.path, contents: nil)
+            }
+            if let handle = try? FileHandle(forWritingTo: url) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+            }
         }
     }
 
