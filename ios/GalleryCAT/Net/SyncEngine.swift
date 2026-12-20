@@ -170,6 +170,7 @@ final class SyncEngine: SessionDelegate {
 
         phase = .connecting
         detail = "正在连接 \(peer.name)…"
+        onLog?("发起连接：endpoint=\(peer.endpoint)")
         publishStatus()
         publishActivity(true)
 
@@ -196,6 +197,7 @@ final class SyncEngine: SessionDelegate {
         let delay = backoffDelays[index]
         phase = .waitingRetry
         detail = error.map { "\($0)" } ?? "连接已断开"
+        onLog?("连接未成功：\(detail)，\(Int(delay)) 秒后重试")
         publishActivity(false)
         publishStatus(retryIn: Int(delay))
 

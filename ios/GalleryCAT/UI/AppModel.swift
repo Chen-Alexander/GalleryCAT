@@ -6,6 +6,7 @@ import Foundation
 import SwiftUI
 import UIKit
 import Photos
+import Darwin
 
 struct LogEntry: Identifiable {
     let id: UUID
@@ -260,6 +261,7 @@ final class AppModel: ObservableObject {
             guard !self.didStart else { return }
             self.didStart = true
             self.log("GalleryCAT 启动，协议 v\(Proto.version)，端口 \(Proto.port)")
+            self.log("本机网络接口：\(AppModel.localIPv4Addresses())")
 
             let selfTest = ContentFingerprint.selfTest()
             self.selfTestPassed = selfTest.passed
@@ -794,6 +796,29 @@ final class AppModel: ObservableObject {
 
     static func formatSpeed(_ bytesPerSecond: Double) -> String {
         return AppModel.formatBytes(Int64(max(0, bytesPerSecond))) + "/s"
+    }
+
+    /// 诊断用：列出 en0 等接口的 IPv4 地址，写进日志判断是否与对端在同一网段。
+    static func localIPv4Addresses() -> String {
+        var result: [String] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return "getifaddrs 失败" }
+        defer { freeifaddrs(first) }
+        var pointer: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = pointer {
+            let flags = Int32(current.pointee.ifa_flags)
+            if (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, let addr = current.pointee.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_INET) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                let len = socklen_t(addr.pointee.sa_len)
+                if getnameinfo(addr, len, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let name = String(cString: current.pointee.ifa_name)
+                    result.append("\(name)=\(String(cString: host))")
+                }
+            }
+            pointer = current.pointee.ifa_next
+        }
+        return result.isEmpty ? "（无 IPv4 接口）" : result.joined(separator: ", ")
     }
 
     static func databasePath() -> String {

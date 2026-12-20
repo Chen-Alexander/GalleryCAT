@@ -217,14 +217,18 @@ final class Session {
 
     private func handleConnectionState(_ connectionState: NWConnection.State) {
         switch connectionState {
+        case .preparing:
+            onLog?("连接状态：准备中（正在解析/建立 TCP 连接）")
         case .ready:
             cancelTimeout()
             beginHandshake()
         case .waiting(let error):
             onLog?("连接等待中：\(error.localizedDescription)")
         case .failed(let error):
+            onLog?("连接失败：\(error.localizedDescription)")
             closeOnQueue(.ioError(error.localizedDescription))
         case .cancelled:
+            onLog?("连接已取消")
             closeOnQueue(.closed)
         default:
             break
@@ -705,6 +709,9 @@ final class Session {
 
     private func closeOnQueue(_ error: SessionError?) {
         guard state != .closed else { return }
+        if let error = error {
+            onLog?("会话关闭：\(error)")
+        }
         state = .closed
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
