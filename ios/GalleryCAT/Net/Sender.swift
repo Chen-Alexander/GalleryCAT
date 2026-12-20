@@ -558,12 +558,19 @@ final class Sender {
     private var watchdog: DispatchWorkItem?
     private var emptyPolls = 0
     // 发送预取：后台并行暂存接下来的待发送原图，和当前上传/校验重叠，避免串行等 iCloud。
-    // 下载是 I/O 等待（信号量阻塞），可以多于 CPU 核数；用 16 路并发 + 字节预算限制占用。
+    // 并发窗口是自适应的（AIMD）：按实测吞吐增减，失败/退避时收缩；
+    // 低电量/热节流时限制上限；字节预算按当前可用存储动态计算。
     private var prefetching: Set<String> = []
     private var prefetched: Set<String> = []
     private var prefetchSizes: [String: Int64] = [:]
-    private let prefetchWindow = 16
-    private let prefetchByteBudget: Int64 = 2_500_000_000
+    private var prefetchWindow = 12
+    private let prefetchWindowMin = 4
+    private let prefetchWindowMax = 32
+    private let prefetchHardByteCap: Int64 = 2_500_000_000
+    private var prefetchEpochStartNs: UInt64 = 0
+    private var prefetchEpochBytes: Int64 = 0
+    private var prefetchEpochFailures = 0
+    private var prefetchLastSpeedMBps = 0.0
 
     init(store: Store, library: Library, staging: Staging, pipeline: IndexPipeline, localName: String) {
         self.store = store
@@ -582,6 +589,12 @@ final class Sender {
             self.peerName = peerName
             self.running = true
             self.phase = .idle
+            // 每次同步从较小窗口重新探测，按实测吞吐逐步调整
+            self.prefetchWindow = 12
+            self.prefetchEpochStartNs = 0
+            self.prefetchEpochBytes = 0
+            self.prefetchEpochFailures = 0
+            self.prefetchLastSpeedMBps = 0
             do {
                 try self.store.resetFailedAndInterrupted()
             } catch {
@@ -630,15 +643,71 @@ final class Sender {
     /// 后台预取接下来的待发送原图：
     /// 之前是串行的（下载 → 算指纹 → 发送 → 下一张），实测 iCloud 重新下载占了约 77% 时间。
     /// 现在发送当前文件的同时，最多并行暂存 N 张后续文件（校验指纹相同才标记就绪）。
+    /// 当前还能用于预取的字节预算：取 min(硬上限 2.5GB, 可用空间 - 3GB 预留)。
+    /// 存储紧张时自动降到 0，不再开新预取（正在发送/已就绪的文件不受影响）。
+    private func availablePrefetchBytes() -> Int64 {
+        let values = try? staging.root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        guard let free = values?.volumeAvailableCapacityForImportantUsage else { return prefetchHardByteCap }
+        let reserve: Int64 = 3_000_000_000
+        let usable = free - reserve
+        if usable <= 0 { return 0 }
+        return min(prefetchHardByteCap, usable)
+    }
+
+    /// 低电量或热节流时限制预取上限（资源受限时优先保证正在发送的那一张）。
+    private func effectivePrefetchCap() -> Int {
+        let info = ProcessInfo.processInfo
+        if info.isLowPowerModeEnabled || info.thermalState == .serious || info.thermalState == .critical {
+            return min(prefetchWindowMax, 8)
+        }
+        return prefetchWindowMax
+    }
+
+    /// 根据刚完成的一次预取更新 AIMD 窗口。每约 2.5 秒评估一次：
+    /// - 有失败：窗口减半（退避）；
+    /// - 吞吐明显下降（< 上次 90%）：加并发反而更慢 → 收缩；
+    /// - 吞吐上升：+2；持平：+1（缓慢试探上限）。
+    /// 只在 Sender.queue 上调用。
+    private func recordPrefetchSample(bytes: Int64, failed: Bool) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if prefetchEpochStartNs == 0 { prefetchEpochStartNs = now }
+        prefetchEpochBytes += max(0, bytes)
+        if failed { prefetchEpochFailures += 1 }
+        let elapsed = Double(now &- prefetchEpochStartNs) / 1_000_000_000.0
+        guard elapsed >= 2.5 else { return }
+        let speedMBps = Double(prefetchEpochBytes) / elapsed / 1_000_000.0
+        let previous = prefetchWindow
+        if prefetchEpochFailures > 0 {
+            prefetchWindow = max(prefetchWindowMin, prefetchWindow / 2)
+        } else if prefetchLastSpeedMBps > 0.05 && speedMBps < prefetchLastSpeedMBps * 0.9 {
+            prefetchWindow = max(prefetchWindowMin, prefetchWindow - max(2, prefetchWindow / 4))
+        } else if prefetchLastSpeedMBps <= 0.05 || speedMBps > prefetchLastSpeedMBps * 1.03 {
+            prefetchWindow = min(prefetchWindowMax, prefetchWindow + 2)
+        } else {
+            prefetchWindow = min(prefetchWindowMax, prefetchWindow + 1)
+        }
+        if prefetchWindow != previous {
+            onLog?("预取并发自适应：\(previous) → \(prefetchWindow)（近期下载 \(String(format: "%.1f", speedMBps)) MB/s，失败 \(prefetchEpochFailures)）")
+        }
+        prefetchLastSpeedMBps = speedMBps
+        prefetchEpochStartNs = now
+        prefetchEpochBytes = 0
+        prefetchEpochFailures = 0
+    }
+
     private func schedulePrefetch() {
         guard running, session != nil else { return }
-        let free = prefetchWindow - prefetching.count - prefetched.count
+        // 实际生效窗口 = min(当前自适应窗口, 资源上限)
+        let effectiveWindow = min(prefetchWindow, effectivePrefetchCap())
+        let free = effectiveWindow - prefetching.count - prefetched.count
         guard free > 0 else { return }
+        let byteCap = availablePrefetchBytes()
+        guard byteCap > 0 else { return }
         let currentId = current?.record.assetId
         var usedBytes = prefetchSizes.values.reduce(0, +)
         let rows: [OutgoingRecord]
         do {
-            rows = try store.needUploadRecords(limit: prefetchWindow * 4)
+            rows = try store.needUploadRecords(limit: max(32, prefetchWindowMax * 2))
         } catch {
             return
         }
@@ -649,7 +718,7 @@ final class Sender {
             if id == currentId || prefetched.contains(id) || prefetching.contains(id) { continue }
             guard let contentId = row.contentId else { continue }
             let rowSize = contentId.sizeInt64 ?? max(0, row.size)
-            if usedBytes > 0 && usedBytes + rowSize > prefetchByteBudget { break }
+            if usedBytes > 0 && usedBytes + rowSize > byteCap { break }
             let url = staging.url(forAssetId: id)
             if FileManager.default.fileExists(atPath: url.path) {
                 staging.protect(url)
@@ -686,6 +755,7 @@ final class Sender {
                     if let failure = failure {
                         self.onLog?(failure)
                     }
+                    self.recordPrefetchSample(bytes: ready ? rowSize : 0, failed: !ready)
                     if ready, self.running, self.current?.record.assetId != id {
                         self.prefetched.insert(id)
                         self.staging.protect(url)
