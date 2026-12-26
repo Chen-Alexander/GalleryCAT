@@ -434,7 +434,6 @@ final class Store {
     /// 当丢失 content_id 的 pending 条目超过一半、且 content 表里仍能按
     /// (localIdentifier, size) 唯一匹配回来时，自动重新关联为 hashed（随后 QUERY 会判定安卓已有）。
     private func repairOrphanedContentLinks(_ database: SQLiteDatabase) {
-        let localIdExpr = "CASE WHEN outgoing.asset_id LIKE '%#pairedVideo' THEN substr(outgoing.asset_id, 1, length(outgoing.asset_id) - 12) ELSE outgoing.asset_id END"
         var total = 0
         var orphans = 0
         do {
@@ -447,15 +446,46 @@ final class Store {
         }
         guard total > 200, orphans > total / 2 else { return }
         do {
-            let update = try database.prepare("""
-            UPDATE outgoing SET
-                content_id = (SELECT c.id FROM content c WHERE c.media_id = \(localIdExpr) AND c.size = outgoing.size),
-                state = 'hashed', fail_count = 0, needs_cloud = 0, updated_at = ?
-            WHERE content_id IS NULL AND state = 'pending'
-              AND (SELECT COUNT(*) FROM content c WHERE c.media_id = \(localIdExpr) AND c.size = outgoing.size) = 1
-            """)
-            update.bindInt64(1, Proto.nowMs())
-            try update.step()
+            // 先把 content 表读进内存，建 (media_id,size) → id 的唯一映射。
+            // 不要在 SQL 里做逐行相关子查询：在 18815 行的表上实测会超过 20 秒，
+            // 触发 iOS 启动看门狗 0x8BADF00D（v18 的教训）。内存字典 + 单事务批量更新是毫秒级。
+            var lookup: [String: String] = [:]
+            let contentStmt = try database.prepare("SELECT id, size, media_id FROM content WHERE media_id IS NOT NULL AND media_id != ''")
+            while try contentStmt.step() {
+                guard let id = contentStmt.columnText(0), let mid = contentStmt.columnText(2) else { continue }
+                let key = mid + "\u{1}" + String(contentStmt.columnInt64(1))
+                if lookup[key] != nil {
+                    lookup[key] = ""   // 有歧义（同 media_id+size 多条）就不自动关联
+                } else {
+                    lookup[key] = id
+                }
+            }
+            let select = try database.prepare("SELECT asset_id, size FROM outgoing WHERE content_id IS NULL AND state = 'pending'")
+            var pairs: [(String, String)] = []
+            while try select.step() {
+                guard let aid = select.columnText(0) else { continue }
+                let base = aid.hasSuffix("#pairedVideo") ? String(aid.dropLast(12)) : aid
+                let key = base + "\u{1}" + String(select.columnInt64(1))
+                if let cid = lookup[key], !cid.isEmpty { pairs.append((aid, cid)) }
+            }
+            guard !pairs.isEmpty else { return }
+            try database.execute("BEGIN IMMEDIATE;")
+            do {
+                let update = try database.prepare("UPDATE outgoing SET content_id = ?, state = 'hashed', fail_count = 0, needs_cloud = 0, updated_at = ? WHERE asset_id = ? AND content_id IS NULL AND state = 'pending'")
+                let now = Proto.nowMs()
+                for (aid, cid) in pairs {
+                    update.reset()
+                    update.clearBindings()
+                    update.bindText(1, cid)
+                    update.bindInt64(2, now)
+                    update.bindText(3, aid)
+                    try update.step()
+                }
+                try database.execute("COMMIT;")
+            } catch {
+                try? database.execute("ROLLBACK;")
+                throw error
+            }
         } catch {
             // 自愈失败不阻塞启动；下次启动再尝试
         }
