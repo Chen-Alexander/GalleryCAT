@@ -225,6 +225,7 @@ final class Store {
         self.database = database
         try createSchema(database)
         rebaseStoredAbsolutePaths(database)
+        repairOrphanedContentLinks(database)
     }
 
     func close() {
@@ -427,26 +428,73 @@ final class Store {
 
     // MARK: outgoing
 
+    /// PhotoKit 偶尔会把整库资产的 modificationDate 刷新成同一时刻（本机 2026-12-26 遇到：
+    /// 18821 条 mtime 全变、size 全没变），upsertAssets 把它误判为内容变化，清空了
+    /// content_id 并把状态重置成 pending，界面看起来就像“索引没了、重新开始索引”。
+    /// 当丢失 content_id 的 pending 条目超过一半、且 content 表里仍能按
+    /// (localIdentifier, size) 唯一匹配回来时，自动重新关联为 hashed（随后 QUERY 会判定安卓已有）。
+    private func repairOrphanedContentLinks(_ database: SQLiteDatabase) {
+        let localIdExpr = "CASE WHEN outgoing.asset_id LIKE '%#pairedVideo' THEN substr(outgoing.asset_id, 1, length(outgoing.asset_id) - 12) ELSE outgoing.asset_id END"
+        var total = 0
+        var orphans = 0
+        do {
+            let st = try database.prepare("SELECT COUNT(*) FROM outgoing")
+            if try st.step() { total = Int(st.columnInt64(0)) }
+            let st2 = try database.prepare("SELECT COUNT(*) FROM outgoing WHERE content_id IS NULL AND state = 'pending'")
+            if try st2.step() { orphans = Int(st2.columnInt64(0)) }
+        } catch {
+            return
+        }
+        guard total > 200, orphans > total / 2 else { return }
+        do {
+            let update = try database.prepare("""
+            UPDATE outgoing SET
+                content_id = (SELECT c.id FROM content c WHERE c.media_id = \(localIdExpr) AND c.size = outgoing.size),
+                state = 'hashed', fail_count = 0, needs_cloud = 0, updated_at = ?
+            WHERE content_id IS NULL AND state = 'pending'
+              AND (SELECT COUNT(*) FROM content c WHERE c.media_id = \(localIdExpr) AND c.size = outgoing.size) = 1
+            """)
+            update.bindInt64(1, Proto.nowMs())
+            try update.step()
+        } catch {
+            // 自愈失败不阻塞启动；下次启动再尝试
+        }
+    }
+
     func upsertAssets(_ assets: [AssetSeed]) throws {
         if assets.isEmpty { return }
         try withDatabase { database in
+            // 先看这轮扫描有多少条既有资产的 mtime 变了。若大面积（>1/3）同时变化，
+            // 多半是 PhotoKit 整库刷新 modificationDate 而非用户逐张编辑：这轮忽略 mtime 变化，
+            // 保留已有的 content_id / 状态，避免把整个索引重置。少数几张真被编辑时仍按原逻辑重置。
+            var previousMtimes: [String: Int64] = [:]
+            if let m = try? database.prepare("SELECT asset_id, mtime FROM outgoing") {
+                while try m.step() {
+                    if let id = m.columnText(0) { previousMtimes[id] = m.columnInt64(1) }
+                }
+            }
+            var changedCount = 0
+            for asset in assets {
+                if let old = previousMtimes[asset.assetId], old != asset.mtime { changedCount += 1 }
+            }
+            let ignoreMtimeChurn = previousMtimes.count > 100 && changedCount > max(50, previousMtimes.count / 3)
             try database.execute("BEGIN IMMEDIATE;")
             do {
                 let statement = try database.prepare("""
                 INSERT INTO outgoing(asset_id, size, mtime, content_id, state, fail_count, staged_path, updated_at)
                 VALUES(?, ?, ?, NULL, 'pending', 0, NULL, ?)
                 ON CONFLICT(asset_id) DO UPDATE SET
-                    content_id = CASE WHEN outgoing.mtime = excluded.mtime
-                                       AND (excluded.size = 0 OR outgoing.size = excluded.size)
+                    content_id = CASE WHEN (?5 = 1) OR (outgoing.mtime = excluded.mtime
+                                       AND (excluded.size = 0 OR outgoing.size = excluded.size))
                                       THEN outgoing.content_id ELSE NULL END,
-                    state = CASE WHEN outgoing.mtime = excluded.mtime
-                                  AND (excluded.size = 0 OR outgoing.size = excluded.size)
+                    state = CASE WHEN (?5 = 1) OR (outgoing.mtime = excluded.mtime
+                                  AND (excluded.size = 0 OR outgoing.size = excluded.size))
                                  THEN outgoing.state ELSE 'pending' END,
-                    fail_count = CASE WHEN outgoing.mtime = excluded.mtime
-                                       AND (excluded.size = 0 OR outgoing.size = excluded.size)
+                    fail_count = CASE WHEN (?5 = 1) OR (outgoing.mtime = excluded.mtime
+                                       AND (excluded.size = 0 OR outgoing.size = excluded.size))
                                       THEN outgoing.fail_count ELSE 0 END,
-                    staged_path = CASE WHEN outgoing.mtime = excluded.mtime
-                                        AND (excluded.size = 0 OR outgoing.size = excluded.size)
+                    staged_path = CASE WHEN (?5 = 1) OR (outgoing.mtime = excluded.mtime
+                                        AND (excluded.size = 0 OR outgoing.size = excluded.size))
                                        THEN outgoing.staged_path ELSE NULL END,
                     size = CASE WHEN excluded.size = 0 AND outgoing.size > 0
                                 THEN outgoing.size ELSE excluded.size END,
@@ -461,6 +509,7 @@ final class Store {
                     statement.bindInt64(2, asset.size)
                     statement.bindInt64(3, asset.mtime)
                     statement.bindInt64(4, now)
+                    statement.bindInt64(5, ignoreMtimeChurn ? 1 : 0)
                     try statement.step()
                 }
                 try database.execute("COMMIT;")
